@@ -10,6 +10,8 @@ const QR_PREFIX = "MIANDAN-OUT";
 let SERVER = CFG.servers[0];
 let session = null;          // {access_token, refresh_token, expires_at, email, uid}
 let isUploader = false;
+let myStatus = "pending";     // pending 待批准 / approved 已批准 / disabled 已停用
+let pendingCount = 0;
 
 // ---------------------------------------------------------------- 工具
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -28,7 +30,7 @@ function truckName(r) {
 function view(html) { $app.innerHTML = html; window.scrollTo(0, 0); }
 function setWho() {
   document.getElementById("who").innerHTML = session
-    ? `${isUploader ? `<a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
+    ? `${isUploader ? `<a href="#/users">账号管理${pendingCount ? ` <span class="pill">${pendingCount}</span>` : ""}</a> · <a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
 }
 
 // ---------------------------------------------------------------- 服务器（直连连不上自动换备用中转）
@@ -101,7 +103,7 @@ function logout() {
 }
 function showLogin(msg) {
   view(`<div class="card"><h2>登录</h2>
-    <p class="muted">账号由仓库管理员开通。</p>
+    <p class="muted">还没有账号？<a href="#/signup">注册新账号</a>，管理员批准后就能查询。</p>
     <form id="login"><p><input type="email" name="email" placeholder="邮箱" autocomplete="username" required></p>
     <p><input type="password" name="pw" placeholder="密码" autocomplete="current-password" required></p>
     <button class="primary big" type="submit">登录</button></form>
@@ -124,8 +126,10 @@ function showLogin(msg) {
   };
 }
 async function whoAmI() {
-  const rows = await db(`app_admins?select=user_id&user_id=eq.${session.uid}`);
-  isUploader = rows.length > 0;
+  const st = await rpc("my_status");
+  isUploader = !!st.uploader;
+  myStatus = st.status;
+  pendingCount = st.pending || 0;
   setWho();
 }
 
@@ -489,8 +493,76 @@ async function uploadPhotos(files, run) {
   document.getElementById("more").onclick = () => pick("cam-multi", (fs) => uploadPhotos(fs, run));
 }
 
+// ---------------------------------------------------------------- 注册（同事自己注册，管理员批准后才能看）
+function showSignup(msg) {
+  view(`<div class="card"><h2>注册新账号</h2>
+    <p class="muted">注册后请在微信里告诉管理员，批准后就能查询。</p>
+    <form id="su"><p><input type="text" name="name" placeholder="姓名（管理员看得出是谁）" maxlength="40" required></p>
+    <p><input type="email" name="email" placeholder="邮箱（以后用它登录）" autocomplete="username" required></p>
+    <p><input type="password" name="pw" placeholder="密码（至少 8 位）" autocomplete="new-password" minlength="8" required></p>
+    <p><input type="password" name="pw2" placeholder="再输一次密码" autocomplete="new-password" minlength="8" required></p>
+    <button class="primary big" type="submit">注册</button></form>
+    ${msg ? `<div class="msg bad">${esc(msg)}</div>` : ""}
+    <p class="muted"><a href="#/">← 已有账号，去登录</a></p></div>`);
+  document.getElementById("su").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (f.pw.value !== f.pw2.value) { showSignup("两次输入的密码不一样"); return; }
+    f.querySelector("button").disabled = true;
+    try {
+      const d = await json("/auth/v1/signup", { method: "POST", noAuth: true, headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: f.email.value.trim(), password: f.pw.value, data: { name: f.name.value.trim() } }) });
+      if (d && d.access_token) { saveSession(d); await whoAmI(); }
+      location.hash = "#/";
+      route();
+    } catch (err) {
+      const m = err.message;
+      showSignup(/already|registered|exists/i.test(m) ? "这个邮箱已经注册过了，请直接登录" : /password/i.test(m) ? "密码太简单，请换一个更长的" : m);
+    }
+  };
+}
+function showPending() {
+  const disabled = myStatus === "disabled";
+  view(`<div class="card"><h2>${disabled ? "账号已停用" : "已提交，等管理员批准"}</h2>
+    <p>${disabled ? "这个账号已被管理员停用。如有疑问请联系管理员。"
+      : `你的账号 <b>${esc(session.email)}</b> 已注册。请在微信里告诉管理员，批准后点下面的按钮就能查询。`}</p>
+    ${disabled ? "" : `<button class="primary big" id="again">已经批准了？刷新</button>`}</div>`);
+  const b = document.getElementById("again");
+  if (b) b.onclick = async () => { await whoAmI(); route(); };
+}
+
+// ---------------------------------------------------------------- 账号管理（只有上传人）
+const STATUS = { pending: "待批准", approved: "已批准", disabled: "已停用" };
+async function usersPage() {
+  view(`<p class="back"><a href="#/">← 返回</a></p><h1>账号管理</h1><div id="us" class="hint">加载中…</div>`);
+  const box = document.getElementById("us");
+  try {
+    const users = await db("app_users?select=*&order=created_at.desc");
+    const pend = users.filter((u) => u.status === "pending");
+    const rest = users.filter((u) => u.status !== "pending");
+    const row = (u) => `<tr><td><b>${esc(u.name || "—")}</b></td><td>${esc(u.email)}</td><td class="nowrap">${fmt(u.created_at, true)}</td>
+      <td><span class="badge ${u.status === "approved" ? "ok" : u.status === "pending" ? "warn" : ""}">${STATUS[u.status]}</span></td>
+      <td class="nowrap">${u.user_id === session.uid ? `<span class="hint">（你自己）</span>`
+        : u.status === "pending" ? `<button class="small-btn primary" data-u="${u.user_id}" data-s="approved">批准</button> <button class="small-btn" data-u="${u.user_id}" data-s="rejected">拒绝</button>`
+        : u.status === "approved" ? `<button class="small-btn" data-u="${u.user_id}" data-s="disabled">停用</button>`
+        : `<button class="small-btn" data-u="${u.user_id}" data-s="approved">恢复</button>`}</td></tr>`;
+    box.innerHTML = `<section class="card"><h2>待批准（${pend.length}）</h2>
+        ${pend.length ? table(["姓名", "邮箱", "注册时间", "状态", ""], pend.map(row)) : `<p class="hint">没有新的申请</p>`}</section>
+      <section class="card"><h2>所有账号（${rest.length}）</h2>${table(["姓名", "邮箱", "注册时间", "状态", ""], rest.map(row))}
+        <p class="hint">停用后，这个人就不能再查询了（以后可以恢复）。拒绝 = 删掉这个注册。</p></section>`;
+    box.querySelectorAll("button[data-u]").forEach((b) => (b.onclick = async () => {
+      const u = users.find((x) => x.user_id === b.dataset.u);
+      const act = { approved: "批准", rejected: "拒绝（删除注册）", disabled: "停用" }[b.dataset.s];
+      if (!confirm(`${act}：${u.name || ""} ${u.email}？`)) return;
+      b.disabled = true;
+      try { await rpc("set_user_status", { p_user: b.dataset.u, p_status: b.dataset.s }); await whoAmI(); usersPage(); }
+      catch (e) { alert(e.message); b.disabled = false; }
+    }));
+  } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+
 // ---------------------------------------------------------------- 访问记录（只有上传人能看）
-const ACTIONS = { login: "登录", search: "查询", run: "看一车", container: "看货柜", sheet: "看签字单 / 照片", export: "导出" };
+const ACTIONS = { login: "登录", search: "查询", run: "看一车", container: "看货柜", sheet: "看签字单 / 照片", export: "导出", account: "账号管理" };
 async function logPage() {
   const today = new Date(), from = new Date(today.getTime() - 30 * 864e5);
   const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -532,8 +604,10 @@ async function logPage() {
 async function route() {
   const h = decodeURIComponent(location.hash.slice(1) || "/");
   if (h === "/logout") { logout(); location.hash = "#/"; return; }
-  if (!session) { showLogin(); return; }
+  if (!session) { if (h === "/signup") showSignup(); else showLogin(); return; }
   if (session.expires_at < Date.now() + 60000 && !(await refresh())) { showLogin("登录已过期，请重新登录"); return; }
+  if (!isUploader && myStatus !== "approved") return showPending();
+  if (h === "/users" && isUploader) return usersPage();
   if (h.startsWith("/q/")) return search(h.slice(3));
   if (h.startsWith("/run/")) return runPage(h.slice(5));
   if (h.startsWith("/c/")) return containerPage(h.slice(3));
