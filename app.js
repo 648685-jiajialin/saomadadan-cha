@@ -273,7 +273,7 @@ async function runPage(id) {
       <section class="card"><div class="head"><h2 class="nomargin">装车照片</h2><div class="right"><span class="hint">${photos.length} 张</span></div></div>
         ${photos.length ? `<div class="grid">${photos.map((s) => thumb(urls[s.path], fmt(s.uploaded_at), "装车照片")).join("")}</div>` : ""}
         ${isUploader ? `<p><button id="add-photo">上传照片</button></p>` : ""}</section>
-      <section class="card"><div class="head"><h2 class="nomargin">装的货</h2><div class="right">${exportBtn("exp")}</div></div>
+      <section class="card"><div class="head"><h2 class="nomargin">货物明细</h2><div class="right">${exportBtn("exp")}</div></div>
         ${contList.map(([c, refs], i) => {
           const list = Object.values(refs);
           const n = list.reduce((a, t) => a + t.pcs.length, 0);
