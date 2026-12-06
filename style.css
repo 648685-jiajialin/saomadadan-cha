@@ -115,3 +115,11 @@ details.cont .tw { margin: 0; }
 .list li:first-child { border-top: 0; }
 .runs li a { display: block; color: var(--text); }
 .center { text-align: center; }
+
+/* 导出、筛选 */
+.small-btn { font-size: 13px; padding: 6px 12px; border-radius: 8px; }
+.bar2 { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 0 0 10px; }
+.filters { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; }
+.filters label { display: flex; flex-direction: column; font-size: 12.5px; color: var(--muted); gap: 4px; }
+.filters input, .filters select { font-size: 15px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg); color: var(--text); }

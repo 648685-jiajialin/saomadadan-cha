@@ -28,7 +28,7 @@ function truckName(r) {
 function view(html) { $app.innerHTML = html; window.scrollTo(0, 0); }
 function setWho() {
   document.getElementById("who").innerHTML = session
-    ? `${esc(session.email)}${isUploader ? " · 上传人" : ""} · <a href="#/logout">退出</a>` : "";
+    ? `${isUploader ? `<a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
 }
 
 // ---------------------------------------------------------------- 服务器（直连连不上自动换备用中转）
@@ -58,6 +58,25 @@ async function json(path, opts) {
   return data;
 }
 const db = (path, opts = {}) => json("/rest/v1/" + path, opts);
+// 查数据走服务器端函数：服务器先记一条访问记录，再给数据
+const rpc = (fn, args = {}) => db("rpc/" + fn, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) });
+const logEvent = (action, target = "", detail = "") => rpc("log_event", { p_action: action, p_target: target, p_detail: detail }).catch(() => {});
+
+// 导出 Excel（CSV，Excel 直接打开；长号码写成 ="…"，不会变成科学计数法）
+function exportCsv(name, head, rows, what) {
+  const cell = (v) => {
+    v = v == null ? "" : String(v);
+    if (/^\d{7,}$/.test(v) || /^0\d+/.test(v)) return `="${v}"`;
+    return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  };
+  const csv = "\ufeff" + [head, ...rows].map((r) => r.map(cell).join(",")).join("\r\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  a.download = name.replace(/[\\/:*?"<>|]/g, "_") + ".csv";
+  document.body.appendChild(a); a.click(); a.remove();
+  logEvent("export", what, `${rows.length} 行`);
+}
+const exportBtn = (id) => `<button class="small-btn" id="${id}">⬇ 导出 Excel</button>`;
 
 // ---------------------------------------------------------------- 登录
 function saveSession(d) {
@@ -97,6 +116,7 @@ function showLogin(msg) {
           body: JSON.stringify({ email: f.email.value.trim(), password: f.pw.value }) });
       saveSession(d);
       await whoAmI();
+      logEvent("login");
       route();
     } catch (err) {
       showLogin(/invalid/i.test(err.message) ? "邮箱或密码不对" : err.message);
@@ -123,16 +143,10 @@ const span = (a, b) => {
 const table = (head, rows, cls = "") => `<div class="tw"><table class="tbl ${cls}"><thead><tr>${head.map((h) =>
   h.endsWith("#") ? `<th class="num">${h.slice(0, -1)}</th>` : `<th>${h}</th>`).join("")}</tr></thead>
   <tbody>${rows.join("")}</tbody></table></div>`;
-function sheetBadge(files, runId) {
-  const sh = files.filter((f) => f.run_id === runId && f.kind === "sheet");
-  if (!sh.length) return `<span class="badge warn">未上传</span>`;
-  const pages = Math.max(...sh.map((s) => s.pages || 1));
-  const have = new Set(sh.map((s) => s.page)).size;
-  return have >= pages ? `<span class="badge ok">✓ ${pages} 页</span>` : `<span class="badge warn">缺 ${pages - have} 页</span>`;
-}
-async function filesOf(runIds) {
-  if (!runIds.length) return [];
-  return db(`files?select=run_id,kind,page,pages&run_id=in.(${runIds.map((x) => `"${x}"`).join(",")})`);
+function sheetBadge(r) {
+  if (!r.sheet_pages) return `<span class="badge warn">未上传</span>`;
+  return r.sheet_have >= r.sheet_pages ? `<span class="badge ok">✓ ${r.sheet_pages} 页</span>`
+    : `<span class="badge warn">缺 ${r.sheet_pages - r.sheet_have} 页</span>`;
 }
 
 // ---------------------------------------------------------------- 首页：查询 + 最近的车 + 上传
@@ -156,14 +170,13 @@ async function home() {
     document.getElementById("up-photo").onclick = () => choosePhotoRun();
   }
   try {
-    const runs = await db("runs?select=*&order=started_at.desc&limit=30");
-    const files = await filesOf(runs.map((r) => r.id));
+    const runs = await rpc("recent_runs", { lim: 30 });
     document.getElementById("runs").innerHTML = runs.length ? table(["出库时间", "渠道", "件数#", "货柜", "签字单"],
       runs.map((r) => `<tr class="link" data-href="#/run/${encodeURIComponent(r.id)}">
         <td class="nowrap"><b>${esc(dayTime(r))}</b>${r.ended_at ? "" : ` <span class="badge blue">装车中</span>`}</td>
         <td>${CH(r.channel)}</td><td class="num">${r.pieces}${r.dropship ? `<div class="sub">代发 ${r.dropship}</div>` : ""}</td>
         <td class="conts">${(r.containers || []).map(esc).join("<br>") || "—"}</td>
-        <td>${sheetBadge(files, r.id)}</td></tr>`), "runs")
+        <td>${sheetBadge(r)}</td></tr>`), "runs")
       : "还没有出库记录（电脑上的扫码打单联网后会自动上传）";
     clickRows();
   } catch (e) { document.getElementById("runs").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
@@ -177,10 +190,10 @@ async function search(q) {
   view(`<p class="back"><a href="#/">← 返回</a></p><h1>查询「${esc(q)}」</h1><div id="res" class="hint">查询中…</div>`);
   const box = document.getElementById("res");
   try {
-    const rows = await db("rpc/lookup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ q }) });
+    const res = await rpc("lookup", { q });
+    const rows = res.pieces || [];
     if (!rows.length) { box.innerHTML = `<section class="card">没有找到。请检查号码，或者这票还没导入 / 还没同步。</section>`; return; }
-    const runIds = [...new Set(rows.map((r) => r.run_id).filter(Boolean))];
-    const runs = runIds.length ? await db(`runs?select=*&id=in.(${runIds.map((x) => `"${x}"`).join(",")})`) : [];
+    const runs = res.runs || [];
     const runOf = Object.fromEntries(runs.map((r) => [r.id, r]));
     const qq = q.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
     const conts = [...new Set(rows.map((r) => r.container).filter((c) => c && c.toUpperCase() === qq))];
@@ -188,8 +201,11 @@ async function search(q) {
     rows.forEach((r) => (byRef[r.ref + "|" + r.container] = byRef[r.ref + "|" + r.container] || []).push(r));
     const groups = Object.values(byRef);
     box.innerHTML = conts.map((c) => `<a class="card go" href="#/c/${encodeURIComponent(c)}">这是货柜号：查看 <b>货柜 ${esc(c)}</b> 的出库情况 →</a>`).join("")
-      + `<p class="hint">找到 ${groups.length} 票${groups.length > 60 ? "，只显示前 60 票，请输入更完整的号码" : ""}</p>`
+      + `<div class="bar2"><span class="hint">找到 ${groups.length} 票 ${rows.length} 件${groups.length > 60 ? "，只显示前 60 票，请输入更完整的号码" : ""}</span>${exportBtn("exp")}</div>`
       + groups.slice(0, 60).map((ps) => refCard(ps, runOf)).join("");
+    document.getElementById("exp").onclick = () => exportCsv(`查询_${q}`, ["Ref", "货柜", "渠道", "快递单号", "件号", "总件数", "状态", "出库时间", "哪一车", "货物"],
+      rows.map((p) => [p.ref, p.container, p.channel, p.tracking, p.piece, p.total, p.state, fmt(p.outbound_at, true),
+        runOf[p.run_id] ? `${runOf[p.run_id].started_local.replace("T", " ").slice(0, 16)} ${runOf[p.run_id].channel || ""}` : "", p.goods]), `查询 ${q}`);
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
 function refCard(ps, runOf) {
@@ -220,13 +236,9 @@ async function runPage(id) {
   view(`<p class="back"><a href="#/">← 返回</a></p><div id="run" class="hint">加载中…</div>`);
   const box = document.getElementById("run");
   try {
-    const [runs, pieces, files, drops] = await Promise.all([
-      db(`runs?select=*&id=eq.${encodeURIComponent(id)}`),
-      db(`pieces?select=ref,container,piece,total,channel,tracking,outbound_at&run_id=eq.${encodeURIComponent(id)}&order=container,ref,piece&limit=5000`),
-      db(`files?select=*&run_id=eq.${encodeURIComponent(id)}&order=kind,page,uploaded_at`),
-      db(`dropship?select=code,at&run_id=eq.${encodeURIComponent(id)}&order=at`)]);
-    const r = runs[0];
-    if (!r) { box.innerHTML = `<section class="card">没有这一车</section>`; return; }
+    const d = await rpc("get_run", { p_id: id });
+    if (!d) { box.innerHTML = `<section class="card">没有这一车</section>`; return; }
+    const r = d.run, pieces = d.pieces || [], files = d.files || [], drops = d.dropship || [];
     const sheets = files.filter((f) => f.kind === "sheet");
     const photos = files.filter((f) => f.kind === "photo");
     const urls = await signed(files.map((f) => f.path));
@@ -253,12 +265,12 @@ async function runPage(id) {
         <div class="stats"><div><b>${r.pieces}</b><span>件</span></div><div><b>${contList.length}</b><span>个货柜</span></div>
           <div><b>${r.dropship}</b><span>一件代发</span></div></div></section>
       <section class="card"><div class="head"><h2 class="nomargin">签字单</h2><div class="right">${sheetState}</div></div>
-        ${sheets.length ? `<div class="grid">${sheets.map((s) => thumb(urls[s.path], `第 ${s.page || "?"}/${s.pages || "?"} 页 · ${fmt(s.uploaded_at)}`)).join("")}</div>` : ""}
+        ${sheets.length ? `<div class="grid">${sheets.map((s) => thumb(urls[s.path], `第 ${s.page || "?"}/${s.pages || "?"} 页 · ${fmt(s.uploaded_at)}`, `签字单第 ${s.page}/${s.pages} 页`)).join("")}</div>` : ""}
         ${isUploader ? `<p><button id="add-sheet">📷 上传签字单</button></p>` : ""}</section>
       <section class="card"><div class="head"><h2 class="nomargin">装车照片</h2><div class="right"><span class="hint">${photos.length} 张</span></div></div>
-        ${photos.length ? `<div class="grid">${photos.map((s) => thumb(urls[s.path], fmt(s.uploaded_at))).join("")}</div>` : `<p class="hint">没有照片</p>`}
+        ${photos.length ? `<div class="grid">${photos.map((s) => thumb(urls[s.path], fmt(s.uploaded_at), "装车照片")).join("")}</div>` : `<p class="hint">没有照片</p>`}
         ${isUploader ? `<p><button id="add-photo">📷 拍装车照片</button></p>` : ""}</section>
-      <section class="card"><h2>装的货</h2>
+      <section class="card"><div class="head"><h2 class="nomargin">装的货</h2><div class="right">${exportBtn("exp")}</div></div>
         ${contList.map(([c, refs], i) => {
           const list = Object.values(refs);
           const n = list.reduce((a, t) => a + t.pcs.length, 0);
@@ -273,14 +285,19 @@ async function runPage(id) {
         ${drops.length ? `<details class="cont"><summary><span class="ctitle">一件代发</span><span class="hint">${drops.length} 件</span></summary>
           ${table(["面单条码（SSCC）", "时间"], drops.map((d) => `<tr><td class="mono">${esc(d.code)}</td><td class="nowrap">${fmt(d.at)}</td></tr>`))}</details>` : ""}
       </section>`;
+    document.getElementById("exp").onclick = () => exportCsv(`${r.channel || ""}出库_${r.started_local.replace(/[-:]/g, "").replace("T", "_").slice(0, 13)}`,
+      ["货柜", "Ref", "件号", "总件数", "快递单号", "出库时间"],
+      pieces.map((p) => [p.container, p.ref, p.piece, p.total, p.tracking, fmt(p.outbound_at, true)])
+        .concat(drops.map((x) => ["一件代发", "", "", "", x.code, fmt(x.at, true)])), `一车 ${dayTime(r)} ${r.channel || ""}`);
+    box.querySelectorAll("a[data-sheet]").forEach((a) => a.addEventListener("click", () => logEvent("sheet", id, a.dataset.sheet)));
     if (isUploader) {
       document.getElementById("add-sheet").onclick = () => pick("cam", (fs) => uploadSheet(fs[0], r));
       document.getElementById("add-photo").onclick = () => pick("cam-multi", (fs) => uploadPhotos(fs, r));
     }
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
-function thumb(url, cap) {
-  return url ? `<figure><a href="${esc(url)}" target="_blank" rel="noopener"><img src="${esc(url)}" loading="lazy" alt=""></a><figcaption>${esc(cap)}</figcaption></figure>` : "";
+function thumb(url, cap, what = "") {
+  return url ? `<figure><a href="${esc(url)}" target="_blank" rel="noopener" data-sheet="${esc(what)}"><img src="${esc(url)}" loading="lazy" alt=""></a><figcaption>${esc(cap)}</figcaption></figure>` : "";
 }
 async function signed(paths) {
   if (!paths.length) return {};
@@ -296,28 +313,30 @@ async function containerPage(c) {
   view(`<p class="back"><a href="#/">← 返回</a></p><div id="cont" class="hint">加载中…</div>`);
   const box = document.getElementById("cont");
   try {
-    const ps = await db(`pieces?select=ref,piece,total,state,run_id,outbound_at,printed_at,channel,tracking&container=eq.${encodeURIComponent(c)}&order=ref,piece&limit=5000`);
-    const runIds = [...new Set(ps.map((p) => p.run_id).filter(Boolean))];
-    const runs = runIds.length ? await db(`runs?select=*&id=in.(${runIds.map((x) => `"${x}"`).join(",")})&order=started_at`) : [];
-    const files = await filesOf(runIds);
+    const d = await rpc("get_container", { p_c: c });
+    const ps = (d && d.pieces) || [], runs = (d && d.runs) || [];
     const shipped = ps.filter((p) => p.state === "已出库" || p.state === "盘点确认已出库").length;
     const stockTake = ps.filter((p) => p.state === "盘点确认已出库").length;
     const left = ps.filter((p) => p.state === "在库" || p.state === "未打印");
     const leftRefs = {};
     left.forEach((p) => ((leftRefs[p.ref] = leftRefs[p.ref] || { ref: p.ref, total: p.total, tracking: p.tracking, ch: p.channel, pcs: [], printed: true }).pcs.push(p.piece),
       p.state === "未打印" && (leftRefs[p.ref].printed = false)));
-    box.innerHTML = `<section class="card"><h1 class="nomargin">货柜 ${esc(c)}</h1>
+    box.innerHTML = `<section class="card"><div class="head"><h1 class="nomargin">货柜 ${esc(c)}</h1><div class="right">${exportBtn("exp")}</div></div>
         <div class="stats"><div><b>${ps.length}</b><span>件</span></div><div><b class="ok">${shipped}</b><span>已出库</span></div>
         <div><b class="${left.length ? "warn" : ""}">${left.length}</b><span>还没出库</span></div><div><b>${runs.length}</b><span>车</span></div></div></section>
       <section class="card"><h2>分几车走的</h2>
         ${runs.length ? table(["出库时间", "渠道", "本柜件数#", "这车共#", "签字单"], runs.map((r) => `<tr class="link" data-href="#/run/${encodeURIComponent(r.id)}">
           <td class="nowrap"><b>${esc(dayTime(r))}</b></td><td>${CH(r.channel)}</td><td class="num">${ps.filter((p) => p.run_id === r.id).length}</td>
-          <td class="num">${r.pieces}</td><td>${sheetBadge(files, r.id)}</td></tr>`)) : `<p class="hint">还没有出库</p>`}
+          <td class="num">${r.pieces}</td><td>${sheetBadge(r)}</td></tr>`)) : `<p class="hint">还没有出库</p>`}
         ${stockTake ? `<p class="hint">另有 ${stockTake} 件“盘点确认已出库”（没走系统出库，没有签字单）</p>` : ""}</section>
       ${left.length ? `<section class="card"><h2>还在仓库 / 没出库（${Object.keys(leftRefs).length} 票 ${left.length} 件）</h2>
         ${table(["Ref", "渠道", "件#", "快递单号", "状态"], Object.values(leftRefs).map((t) => `<tr><td class="ref-sm">${esc(t.ref)}</td><td>${CH(t.ch)}</td>
           <td class="num">${t.total ? t.pcs.join("、") + `<span class="hint">/${t.total}</span>` : t.pcs.length}</td><td class="mono">${esc(t.tracking || "—")}</td>
           <td>${t.printed ? `<span class="warn">在仓库</span>` : `<span class="muted">未打印面单</span>`}</td></tr>`))}</section>` : ""}`;
+    const runOf = Object.fromEntries(runs.map((r) => [r.id, r]));
+    document.getElementById("exp").onclick = () => exportCsv(`货柜_${c}`, ["货柜", "Ref", "渠道", "快递单号", "件号", "总件数", "状态", "出库时间", "哪一车"],
+      ps.map((p) => [c, p.ref, p.channel, p.tracking, p.piece, p.total, p.state, fmt(p.outbound_at, true),
+        runOf[p.run_id] ? `${runOf[p.run_id].started_local.replace("T", " ").slice(0, 16)} ${runOf[p.run_id].channel || ""}` : ""]), `货柜 ${c}`);
     clickRows();
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
@@ -470,6 +489,45 @@ async function uploadPhotos(files, run) {
   document.getElementById("more").onclick = () => pick("cam-multi", (fs) => uploadPhotos(fs, run));
 }
 
+// ---------------------------------------------------------------- 访问记录（只有上传人能看）
+const ACTIONS = { login: "登录", search: "查询", run: "看一车", container: "看货柜", sheet: "看签字单 / 照片", export: "导出" };
+async function logPage() {
+  const today = new Date(), from = new Date(today.getTime() - 30 * 864e5);
+  const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  view(`<p class="back"><a href="#/">← 返回</a></p><h1>访问记录</h1>
+    <section class="card"><form id="f" class="filters">
+      <label>从 <input type="date" name="from" value="${iso(from)}"></label>
+      <label>到 <input type="date" name="to" value="${iso(today)}"></label>
+      <label>人 <select name="who"><option value="">全部</option></select></label>
+      <label>动作 <select name="act"><option value="">全部</option>${Object.entries(ACTIONS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></label>
+      <button class="primary" type="submit">筛选</button></form></section>
+    <section class="card"><div class="head"><div id="cnt" class="hint"></div><div class="right">${exportBtn("exp")}</div></div><div id="rows" class="hint">加载中…</div></section>`);
+  const f = document.getElementById("f");
+  let last = [];
+  const load = async () => {
+    const q = [`select=*`, `order=at.desc`, `limit=2000`,
+      `at=gte.${new Date(f.from.value + "T00:00:00").toISOString()}`, `at=lte.${new Date(f.to.value + "T23:59:59").toISOString()}`];
+    if (f.who.value) q.push(`email=eq.${encodeURIComponent(f.who.value)}`);
+    if (f.act.value) q.push(`action=eq.${f.act.value}`);
+    try {
+      last = await db("access_log?" + q.join("&"));
+      const emails = [...new Set(last.map((r) => r.email))].sort();
+      if (f.who.options.length === 1) emails.forEach((e) => f.who.add(new Option(e, e)));
+      document.getElementById("cnt").textContent = `${last.length} 条${last.length >= 2000 ? "（只显示最近 2000 条，请缩小范围）" : ""}`;
+      document.getElementById("rows").innerHTML = last.length ? table(["时间", "人", "动作", "内容", "说明"], last.map((r) => `<tr>
+        <td class="nowrap">${fmt(r.at, true)}</td><td>${esc(r.email)}</td><td class="nowrap">${esc(ACTIONS[r.action] || r.action)}</td>
+        <td>${linkTarget(r)}</td><td class="hint">${esc(r.detail)}</td></tr>`)) : "这段时间没有记录";
+    } catch (e) { document.getElementById("rows").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+  };
+  const linkTarget = (r) => r.action === "run" || r.action === "sheet" ? `<a href="#/run/${encodeURIComponent(r.target)}">${esc(r.action === "run" ? r.detail || r.target : r.target)}</a>`
+    : r.action === "container" ? `<a href="#/c/${encodeURIComponent(r.target)}">货柜 ${esc(r.target)}</a>`
+    : r.action === "search" ? `<a href="#/q/${encodeURIComponent(r.target)}">${esc(r.target)}</a>` : esc(r.target);
+  f.onsubmit = (e) => { e.preventDefault(); load(); };
+  document.getElementById("exp").onclick = () => exportCsv(`访问记录_${f.from.value}_${f.to.value}`, ["时间", "人", "动作", "内容", "说明"],
+    last.map((r) => [fmt(r.at, true), r.email, ACTIONS[r.action] || r.action, r.target, r.detail]), "访问记录");
+  load();
+}
+
 // ---------------------------------------------------------------- 路由
 async function route() {
   const h = decodeURIComponent(location.hash.slice(1) || "/");
@@ -479,6 +537,7 @@ async function route() {
   if (h.startsWith("/q/")) return search(h.slice(3));
   if (h.startsWith("/run/")) return runPage(h.slice(5));
   if (h.startsWith("/c/")) return containerPage(h.slice(3));
+  if (h === "/log" && isUploader) return logPage();
   return home();
 }
 window.addEventListener("hashchange", route);
