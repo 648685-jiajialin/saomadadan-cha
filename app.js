@@ -109,16 +109,43 @@ async function whoAmI() {
   setWho();
 }
 
+// ---------------------------------------------------------------- 显示用的小部件
+const CH = (c) => `<span class="ch ch-${esc((c || "").toLowerCase())}">${esc(c || "—")}</span>`;
+const dayTime = (r) => {
+  const s = r.started_local || "";
+  return `${s.slice(5, 7)}-${s.slice(8, 10)} ${s.slice(11, 16)}`;
+};
+const span = (a, b) => {
+  const x = fmt(a), y = fmt(b);
+  return !x ? "" : (!y || y === x ? x : `${x} – ${y.slice(6)}`);
+};
+// 表头以 # 结尾 = 数字列（右对齐）
+const table = (head, rows, cls = "") => `<div class="tw"><table class="tbl ${cls}"><thead><tr>${head.map((h) =>
+  h.endsWith("#") ? `<th class="num">${h.slice(0, -1)}</th>` : `<th>${h}</th>`).join("")}</tr></thead>
+  <tbody>${rows.join("")}</tbody></table></div>`;
+function sheetBadge(files, runId) {
+  const sh = files.filter((f) => f.run_id === runId && f.kind === "sheet");
+  if (!sh.length) return `<span class="badge warn">未上传</span>`;
+  const pages = Math.max(...sh.map((s) => s.pages || 1));
+  const have = new Set(sh.map((s) => s.page)).size;
+  return have >= pages ? `<span class="badge ok">✓ ${pages} 页</span>` : `<span class="badge warn">缺 ${pages - have} 页</span>`;
+}
+async function filesOf(runIds) {
+  if (!runIds.length) return [];
+  return db(`files?select=run_id,kind,page,pages&run_id=in.(${runIds.map((x) => `"${x}"`).join(",")})`);
+}
+
 // ---------------------------------------------------------------- 首页：查询 + 最近的车 + 上传
 async function home() {
-  view(`<div class="card"><form id="q" class="row"><input type="search" name="q" placeholder="Ref / 快递单号 / SSCC / 货柜号" autofocus>
+  view(`<section class="card search">
+      <form id="q" class="row"><input type="search" name="q" placeholder="输入 Ref、快递单号、SSCC 或货柜号" autofocus>
       <button class="primary" type="submit">查询</button></form>
-      <p class="muted">输入号码的一部分也可以（至少 4 位）。</p></div>
-    ${isUploader ? `<div class="card"><h2>上传</h2>
-      <button class="primary big" id="up-sheet">📷 拍照上传签字单</button>
-      <button class="big" id="up-photo">📷 拍装车照片</button>
-      <p class="muted">签字单：拍出库单（司机签过字的），软件读右上角二维码自动认出是哪一车。</p></div>` : ""}
-    <div class="card"><h2>最近的车</h2><div id="runs" class="muted">加载中…</div></div>`);
+      <p class="hint">号码输入一部分也可以（至少 4 位）</p></section>
+    ${isUploader ? `<section class="card">
+      <div class="two"><button class="primary big" id="up-sheet">📷 拍照上传签字单</button>
+      <button class="big" id="up-photo">📷 拍装车照片</button></div>
+      <p class="hint">签字单：拍司机签过字的出库单，软件读右上角二维码，自动认出是哪一车。</p></section>` : ""}
+    <section class="card"><h2>最近的车</h2><div id="runs" class="hint">加载中…</div></section>`);
   document.getElementById("q").onsubmit = (e) => {
     e.preventDefault();
     const q = e.target.q.value.trim();
@@ -129,67 +156,77 @@ async function home() {
     document.getElementById("up-photo").onclick = () => choosePhotoRun();
   }
   try {
-    const runs = await db("runs?select=*&order=started_at.desc&limit=20");
-    document.getElementById("runs").innerHTML = runs.length ? `<ul class="list runs">${runs.map(runLine).join("")}</ul>`
+    const runs = await db("runs?select=*&order=started_at.desc&limit=30");
+    const files = await filesOf(runs.map((r) => r.id));
+    document.getElementById("runs").innerHTML = runs.length ? table(["出库时间", "渠道", "件数#", "货柜", "签字单"],
+      runs.map((r) => `<tr class="link" data-href="#/run/${encodeURIComponent(r.id)}">
+        <td class="nowrap"><b>${esc(dayTime(r))}</b>${r.ended_at ? "" : ` <span class="badge blue">装车中</span>`}</td>
+        <td>${CH(r.channel)}</td><td class="num">${r.pieces}${r.dropship ? `<div class="sub">代发 ${r.dropship}</div>` : ""}</td>
+        <td class="conts">${(r.containers || []).map(esc).join("<br>") || "—"}</td>
+        <td>${sheetBadge(files, r.id)}</td></tr>`), "runs")
       : "还没有出库记录（电脑上的扫码打单联网后会自动上传）";
+    clickRows();
   } catch (e) { document.getElementById("runs").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
-function runLine(r) {
-  const conts = (r.containers || []).join("、");
-  return `<li><a href="#/run/${encodeURIComponent(r.id)}"><b>${esc(truckName(r))}</b>
-    <span class="muted"> · ${r.pieces} 件${r.dropship ? `（一件代发 ${r.dropship}）` : ""}${conts ? " · " + esc(conts) : ""}${r.ended_at ? "" : " · 进行中"}</span></a></li>`;
+function clickRows() {
+  document.querySelectorAll("tr.link").forEach((tr) => (tr.onclick = () => (location.hash = tr.dataset.href)));
 }
 
-// ---------------------------------------------------------------- 查询结果
+// ---------------------------------------------------------------- 查询结果：一票一张卡片
 async function search(q) {
-  view(`<p><a href="#/">← 返回</a></p><div class="card"><h2>查询：${esc(q)}</h2><div id="res" class="muted">查询中…</div></div>`);
+  view(`<p class="back"><a href="#/">← 返回</a></p><h1>查询「${esc(q)}」</h1><div id="res" class="hint">查询中…</div>`);
   const box = document.getElementById("res");
   try {
     const rows = await db("rpc/lookup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ q }) });
-    if (!rows.length) { box.innerHTML = "没有找到。请检查号码，或者这票还没导入 / 还没同步。"; return; }
+    if (!rows.length) { box.innerHTML = `<section class="card">没有找到。请检查号码，或者这票还没导入 / 还没同步。</section>`; return; }
     const runIds = [...new Set(rows.map((r) => r.run_id).filter(Boolean))];
     const runs = runIds.length ? await db(`runs?select=*&id=in.(${runIds.map((x) => `"${x}"`).join(",")})`) : [];
     const runOf = Object.fromEntries(runs.map((r) => [r.id, r]));
     const qq = q.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
     const conts = [...new Set(rows.map((r) => r.container).filter((c) => c && c.toUpperCase() === qq))];
-    let html = conts.map((c) => `<div class="msg ok">这是货柜号：<a href="#/c/${encodeURIComponent(c)}">查看货柜 ${esc(c)} 的出库情况 →</a></div>`).join("");
     const byRef = {};
     rows.forEach((r) => (byRef[r.ref + "|" + r.container] = byRef[r.ref + "|" + r.container] || []).push(r));
-    html += `<ul class="list">${Object.values(byRef).slice(0, 60).map((ps) => refBlock(ps, runOf)).join("")}</ul>`;
-    if (Object.keys(byRef).length > 60) html += `<p class="muted">结果太多，只显示前 60 票，请输入更完整的号码。</p>`;
-    box.innerHTML = html;
+    const groups = Object.values(byRef);
+    box.innerHTML = conts.map((c) => `<a class="card go" href="#/c/${encodeURIComponent(c)}">这是货柜号：查看 <b>货柜 ${esc(c)}</b> 的出库情况 →</a>`).join("")
+      + `<p class="hint">找到 ${groups.length} 票${groups.length > 60 ? "，只显示前 60 票，请输入更完整的号码" : ""}</p>`
+      + groups.slice(0, 60).map((ps) => refCard(ps, runOf)).join("");
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
-function refBlock(ps, runOf) {
+function refCard(ps, runOf) {
   const p0 = ps[0];
-  const out = ps.filter((p) => p.outbound_at).length;
-  return `<li><div class="ref">${esc(p0.ref || p0.sscc)}</div>
-    <div class="muted"><span class="tag">${esc(p0.channel)}</span>${p0.container ? `货柜 <a href="#/c/${encodeURIComponent(p0.container)}">${esc(p0.container)}</a> · ` : ""}
-    ${p0.tracking ? "快递单号 " + esc(p0.tracking) + " · " : ""}已出库 ${out}/${p0.total || ps.length}${p0.goods ? " · " + esc(p0.goods) : ""}</div>
-    <ul class="pieces">${ps.map((p) => pieceLine(p, runOf[p.run_id])).join("")}</ul></li>`;
+  const total = p0.total || ps.length;
+  const out = ps.filter((p) => p.state === "已出库" || p.state === "盘点确认已出库").length;
+  const status = out >= total ? `<span class="badge ok">全部出库 ${out}/${total}</span>`
+    : out ? `<span class="badge warn">已出库 ${out}/${total}</span>` : `<span class="badge">在仓库 / 未出库</span>`;
+  const meta = [p0.container && `货柜 <a href="#/c/${encodeURIComponent(p0.container)}">${esc(p0.container)}</a>`,
+    p0.tracking && `快递单号 <span class="mono">${esc(p0.tracking)}</span>`, p0.goods && esc(p0.goods)].filter(Boolean);
+  return `<section class="card">
+    <div class="head"><div><div class="ref">${esc(p0.ref || p0.sscc)}</div><div class="meta">${meta.join("<span class='dot'>·</span>")}</div></div>
+      <div class="right">${CH(p0.channel)}${status}</div></div>
+    ${table(["件#", "状态", "时间", "哪一车"], ps.map((p) => pieceRow(p, runOf[p.run_id])), "pieces")}</section>`;
 }
-function pieceLine(p, run) {
-  const n = p.total ? `第 ${p.piece}/${p.total} 件` : "1 件";
-  if (p.state === "已出库") {
-    return `<li><span class="ok">● ${n} 已出库</span> ${fmt(p.outbound_at)}${run ? ` · <a href="#/run/${encodeURIComponent(run.id)}">${esc(truckName(run))}（签字单 / 照片）</a>` : ""}</li>`;
-  }
-  if (p.state === "盘点确认已出库") return `<li><span class="ok">● ${n} 盘点确认已出库</span>（没走系统出库，没有签字单）</li>`;
-  if (p.state === "在库") return `<li><span class="warn">● ${n} 在仓库</span>（${p.printed_at ? "面单已贴 " + fmt(p.printed_at) : ""}）</li>`;
-  return `<li><span class="muted">● ${n} ${esc(p.state || "还没打印面单")}</span></li>`;
+function pieceRow(p, run) {
+  const n = p.total ? `${p.piece}/${p.total}` : "1";
+  const st = { "已出库": `<span class="ok">● 已出库</span>`, "盘点确认已出库": `<span class="ok">● 盘点确认出库</span>`,
+    "在库": `<span class="warn">● 在仓库</span>`, "未打印": `<span class="muted">● 未打印面单</span>` }[p.state] || esc(p.state);
+  const when = p.outbound_at ? fmt(p.outbound_at) : (p.printed_at ? `贴单 ${fmt(p.printed_at)}` : "");
+  const truck = run ? `<a href="#/run/${encodeURIComponent(run.id)}">${esc(dayTime(run))} ${esc(run.channel || "")} 车 →</a>`
+    : (p.state === "盘点确认已出库" ? `<span class="muted">没走系统出库，无签字单</span>` : "");
+  return `<tr><td class="num">${n}</td><td class="nowrap">${st}</td><td class="nowrap">${when}</td><td>${truck}</td></tr>`;
 }
 
-// ---------------------------------------------------------------- 一车：签字单、照片、装了什么
+// ---------------------------------------------------------------- 一车
 async function runPage(id) {
-  view(`<p><a href="#/">← 返回</a></p><div id="run" class="card muted">加载中…</div>`);
+  view(`<p class="back"><a href="#/">← 返回</a></p><div id="run" class="hint">加载中…</div>`);
   const box = document.getElementById("run");
   try {
     const [runs, pieces, files, drops] = await Promise.all([
       db(`runs?select=*&id=eq.${encodeURIComponent(id)}`),
-      db(`pieces?select=ref,container,piece,total,channel&run_id=eq.${encodeURIComponent(id)}&order=container,ref,piece`),
+      db(`pieces?select=ref,container,piece,total,channel,tracking,outbound_at&run_id=eq.${encodeURIComponent(id)}&order=container,ref,piece&limit=5000`),
       db(`files?select=*&run_id=eq.${encodeURIComponent(id)}&order=kind,page,uploaded_at`),
-      db(`dropship?select=code&run_id=eq.${encodeURIComponent(id)}`)]);
+      db(`dropship?select=code,at&run_id=eq.${encodeURIComponent(id)}&order=at`)]);
     const r = runs[0];
-    if (!r) { box.innerHTML = "没有这一车"; return; }
+    if (!r) { box.innerHTML = `<section class="card">没有这一车</section>`; return; }
     const sheets = files.filter((f) => f.kind === "sheet");
     const photos = files.filter((f) => f.kind === "photo");
     const urls = await signed(files.map((f) => f.path));
@@ -197,27 +234,45 @@ async function runPage(id) {
     const have = new Set(sheets.map((s) => s.page));
     const missing = [];
     for (let i = 1; i <= pagesTotal; i++) if (!have.has(i)) missing.push(i);
-    const byCont = {};
-    pieces.forEach((p) => { const c = p.container || "（没有柜号）"; (byCont[c] = byCont[c] || new Set()).add(p.ref); });
-    const contCount = {};
-    pieces.forEach((p) => { const c = p.container || "（没有柜号）"; contCount[c] = (contCount[c] || 0) + 1; });
-    box.className = "card";
-    box.innerHTML = `<h2>${esc(truckName(r))}</h2>
-      <div class="stats"><div><b>${r.pieces}</b><span class="muted">件</span></div>
-        <div><b>${r.dropship}</b><span class="muted">一件代发</span></div>
-        <div><b>${Object.keys(byCont).length}</b><span class="muted">个货柜</span></div></div>
-      <p class="muted">${fmt(r.started_at, true)}${r.ended_at ? " – " + fmt(r.ended_at).slice(6) : " · 进行中"}</p>
-      <h3>签字单</h3>
-      ${sheets.length ? "" : `<p class="warn">还没有上传签字单</p>`}
-      ${missing.length ? `<div class="msg warn">出库单共 ${pagesTotal} 页，还缺第 ${missing.join("、")} 页</div>` : ""}
-      <div class="grid">${sheets.map((s) => thumb(urls[s.path], `第 ${s.page || "?"}/${s.pages || "?"} 页 · ${fmt(s.uploaded_at)}`)).join("")}</div>
-      <h3>装车照片</h3>
-      ${photos.length ? `<div class="grid">${photos.map((s) => thumb(urls[s.path], fmt(s.uploaded_at))).join("")}</div>` : `<p class="muted">没有照片</p>`}
-      ${isUploader ? `<p class="row"><button id="add-sheet">📷 上传签字单</button><button id="add-photo">📷 拍装车照片</button></p>` : ""}
-      <h3>这一车装的货</h3>
-      <ul class="list">${Object.entries(byCont).map(([c, refs]) => `<li><b>${c === "（没有柜号）" ? esc(c) : `<a href="#/c/${encodeURIComponent(c)}">货柜 ${esc(c)}</a>`}</b>
-        <span class="muted"> · ${refs.size} 票 ${contCount[c]} 件</span><div class="muted">${[...refs].map(esc).join("　")}</div></li>`).join("")}
-        ${drops.length ? `<li><b>一件代发</b> <span class="muted">· ${drops.length} 件</span></li>` : ""}</ul>`;
+    // 按货柜 → 按票
+    const conts = {};
+    pieces.forEach((p) => {
+      const c = p.container || "（没有柜号）";
+      const t = ((conts[c] = conts[c] || {})[p.ref] = conts[c][p.ref] || { ref: p.ref, total: p.total, tracking: p.tracking, pcs: [], first: p.outbound_at, last: p.outbound_at });
+      t.pcs.push(p.piece);
+      if (p.outbound_at && (!t.first || p.outbound_at < t.first)) t.first = p.outbound_at;
+      if (p.outbound_at && (!t.last || p.outbound_at > t.last)) t.last = p.outbound_at;
+    });
+    const contList = Object.entries(conts);
+    const sheetState = !sheets.length ? `<span class="badge warn">还没有上传签字单</span>`
+      : missing.length ? `<span class="badge warn">共 ${pagesTotal} 页，缺第 ${missing.join("、")} 页</span>` : `<span class="badge ok">✓ ${pagesTotal} 页齐全</span>`;
+    box.innerHTML = `<section class="card">
+        <div class="head"><div><h1 class="nomargin">${esc(dayTime(r))} 出库</h1>
+          <div class="meta">${fmt(r.started_at, true)}${r.ended_at ? " – " + fmt(r.ended_at).slice(6) : " · 还在装车"}</div></div>
+          <div class="right">${CH(r.channel)}</div></div>
+        <div class="stats"><div><b>${r.pieces}</b><span>件</span></div><div><b>${contList.length}</b><span>个货柜</span></div>
+          <div><b>${r.dropship}</b><span>一件代发</span></div></div></section>
+      <section class="card"><div class="head"><h2 class="nomargin">签字单</h2><div class="right">${sheetState}</div></div>
+        ${sheets.length ? `<div class="grid">${sheets.map((s) => thumb(urls[s.path], `第 ${s.page || "?"}/${s.pages || "?"} 页 · ${fmt(s.uploaded_at)}`)).join("")}</div>` : ""}
+        ${isUploader ? `<p><button id="add-sheet">📷 上传签字单</button></p>` : ""}</section>
+      <section class="card"><div class="head"><h2 class="nomargin">装车照片</h2><div class="right"><span class="hint">${photos.length} 张</span></div></div>
+        ${photos.length ? `<div class="grid">${photos.map((s) => thumb(urls[s.path], fmt(s.uploaded_at))).join("")}</div>` : `<p class="hint">没有照片</p>`}
+        ${isUploader ? `<p><button id="add-photo">📷 拍装车照片</button></p>` : ""}</section>
+      <section class="card"><h2>装的货</h2>
+        ${contList.map(([c, refs], i) => {
+          const list = Object.values(refs);
+          const n = list.reduce((a, t) => a + t.pcs.length, 0);
+          return `<details class="cont"${i === 0 && contList.length <= 3 ? " open" : ""}><summary>
+              <span class="ctitle">${c === "（没有柜号）" ? esc(c) : "货柜 " + esc(c)}</span>
+              <span class="hint">${list.length} 票 · ${n} 件</span>
+              ${c === "（没有柜号）" ? "" : `<a class="small" href="#/c/${encodeURIComponent(c)}" onclick="event.stopPropagation()">货柜情况 →</a>`}</summary>
+            ${table(["Ref", "本车件数#", "快递单号", "出库时间"], list.map((t) => `<tr><td class="ref-sm">${esc(t.ref)}</td>
+              <td class="num">${t.pcs.length}${t.total ? `<span class="hint">/${t.total}</span>` : ""}${t.total && t.pcs.length < t.total ? `<div class="sub">第 ${t.pcs.join("、")} 件</div>` : ""}</td>
+              <td class="mono">${esc(t.tracking || "—")}</td><td class="nowrap">${esc(span(t.first, t.last))}</td></tr>`))}</details>`;
+        }).join("")}
+        ${drops.length ? `<details class="cont"><summary><span class="ctitle">一件代发</span><span class="hint">${drops.length} 件</span></summary>
+          ${table(["面单条码（SSCC）", "时间"], drops.map((d) => `<tr><td class="mono">${esc(d.code)}</td><td class="nowrap">${fmt(d.at)}</td></tr>`))}</details>` : ""}
+      </section>`;
     if (isUploader) {
       document.getElementById("add-sheet").onclick = () => pick("cam", (fs) => uploadSheet(fs[0], r));
       document.getElementById("add-photo").onclick = () => pick("cam-multi", (fs) => uploadPhotos(fs, r));
@@ -225,7 +280,7 @@ async function runPage(id) {
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
 function thumb(url, cap) {
-  return url ? `<div><a href="${esc(url)}" target="_blank" rel="noopener"><img src="${esc(url)}" loading="lazy" alt=""></a><div class="cap">${esc(cap)}</div></div>` : "";
+  return url ? `<figure><a href="${esc(url)}" target="_blank" rel="noopener"><img src="${esc(url)}" loading="lazy" alt=""></a><figcaption>${esc(cap)}</figcaption></figure>` : "";
 }
 async function signed(paths) {
   if (!paths.length) return {};
@@ -236,26 +291,34 @@ async function signed(paths) {
   return out;
 }
 
-// ---------------------------------------------------------------- 一个货柜：分几车走的、还剩几件
+// ---------------------------------------------------------------- 一个货柜：分几车走的、还剩哪些
 async function containerPage(c) {
-  view(`<p><a href="#/">← 返回</a></p><div id="cont" class="card muted">加载中…</div>`);
+  view(`<p class="back"><a href="#/">← 返回</a></p><div id="cont" class="hint">加载中…</div>`);
   const box = document.getElementById("cont");
   try {
-    const ps = await db(`pieces?select=ref,piece,total,state,run_id,outbound_at,channel&container=eq.${encodeURIComponent(c)}&order=ref,piece&limit=5000`);
+    const ps = await db(`pieces?select=ref,piece,total,state,run_id,outbound_at,printed_at,channel,tracking&container=eq.${encodeURIComponent(c)}&order=ref,piece&limit=5000`);
     const runIds = [...new Set(ps.map((p) => p.run_id).filter(Boolean))];
     const runs = runIds.length ? await db(`runs?select=*&id=in.(${runIds.map((x) => `"${x}"`).join(",")})&order=started_at`) : [];
+    const files = await filesOf(runIds);
     const shipped = ps.filter((p) => p.state === "已出库" || p.state === "盘点确认已出库").length;
-    const stock = ps.filter((p) => p.state === "在库");
     const stockTake = ps.filter((p) => p.state === "盘点确认已出库").length;
-    box.className = "card";
-    box.innerHTML = `<h2>货柜 ${esc(c)}</h2>
-      <div class="stats"><div><b>${ps.length}</b><span class="muted">件</span></div><div><b class="ok">${shipped}</b><span class="muted">已出库</span></div>
-      <div><b class="${stock.length ? "warn" : ""}">${ps.length - shipped}</b><span class="muted">没出库</span></div></div>
-      <h3>分 ${runs.length} 车走的</h3>
-      <ul class="list runs">${runs.map((r) => `<li><a href="#/run/${encodeURIComponent(r.id)}"><b>${esc(truckName(r))}</b>
-        <span class="muted"> · 这个货柜 ${ps.filter((p) => p.run_id === r.id).length} 件</span></a></li>`).join("") || "<li class='muted'>还没有出库</li>"}
-        ${stockTake ? `<li class="muted">盘点确认已出库 ${stockTake} 件（没走系统出库）</li>` : ""}</ul>
-      ${stock.length ? `<h3>还在仓库（${stock.length} 件）</h3><div class="muted">${[...new Set(stock.map((p) => p.ref))].map(esc).join("　")}</div>` : ""}`;
+    const left = ps.filter((p) => p.state === "在库" || p.state === "未打印");
+    const leftRefs = {};
+    left.forEach((p) => ((leftRefs[p.ref] = leftRefs[p.ref] || { ref: p.ref, total: p.total, tracking: p.tracking, ch: p.channel, pcs: [], printed: true }).pcs.push(p.piece),
+      p.state === "未打印" && (leftRefs[p.ref].printed = false)));
+    box.innerHTML = `<section class="card"><h1 class="nomargin">货柜 ${esc(c)}</h1>
+        <div class="stats"><div><b>${ps.length}</b><span>件</span></div><div><b class="ok">${shipped}</b><span>已出库</span></div>
+        <div><b class="${left.length ? "warn" : ""}">${left.length}</b><span>还没出库</span></div><div><b>${runs.length}</b><span>车</span></div></div></section>
+      <section class="card"><h2>分几车走的</h2>
+        ${runs.length ? table(["出库时间", "渠道", "本柜件数#", "这车共#", "签字单"], runs.map((r) => `<tr class="link" data-href="#/run/${encodeURIComponent(r.id)}">
+          <td class="nowrap"><b>${esc(dayTime(r))}</b></td><td>${CH(r.channel)}</td><td class="num">${ps.filter((p) => p.run_id === r.id).length}</td>
+          <td class="num">${r.pieces}</td><td>${sheetBadge(files, r.id)}</td></tr>`)) : `<p class="hint">还没有出库</p>`}
+        ${stockTake ? `<p class="hint">另有 ${stockTake} 件“盘点确认已出库”（没走系统出库，没有签字单）</p>` : ""}</section>
+      ${left.length ? `<section class="card"><h2>还在仓库 / 没出库（${Object.keys(leftRefs).length} 票 ${left.length} 件）</h2>
+        ${table(["Ref", "渠道", "件#", "快递单号", "状态"], Object.values(leftRefs).map((t) => `<tr><td class="ref-sm">${esc(t.ref)}</td><td>${CH(t.ch)}</td>
+          <td class="num">${t.total ? t.pcs.join("、") + `<span class="hint">/${t.total}</span>` : t.pcs.length}</td><td class="mono">${esc(t.tracking || "—")}</td>
+          <td>${t.printed ? `<span class="warn">在仓库</span>` : `<span class="muted">未打印面单</span>`}</td></tr>`))}</section>` : ""}`;
+    clickRows();
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
 
