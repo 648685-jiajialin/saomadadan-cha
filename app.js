@@ -10,6 +10,7 @@ const QR_PREFIX = "MIANDAN-OUT";
 let SERVER = CFG.servers[0];
 let session = null;          // {access_token, refresh_token, expires_at, email, uid}
 let isUploader = false;
+let isSigner = false;         // 签字机（PDA）：首页是“待签字”（2026-12-09）
 let myStatus = "pending";     // pending 待批准 / approved 已批准 / disabled 已停用
 let pendingCount = 0;
 
@@ -30,7 +31,7 @@ function truckName(r) {
 function view(html) { $app.innerHTML = html; window.scrollTo(0, 0); }
 function setWho() {
   document.getElementById("who").innerHTML = session
-    ? `${isUploader ? `<a href="#/users">账号管理${pendingCount ? ` <span class="pill">${pendingCount}</span>` : ""}</a> · <a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
+    ? `${isSigner || isUploader ? `<a href="#/sign">待签字</a> · ` : ""}${isUploader ? `<a href="#/users">账号管理${pendingCount ? ` <span class="pill">${pendingCount}</span>` : ""}</a> · <a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
 }
 
 // ---------------------------------------------------------------- 服务器（直连连不上自动换备用中转）
@@ -97,7 +98,7 @@ async function refresh() {
   } catch (e) { logout(); return false; }
 }
 function logout() {
-  session = null; isUploader = false;
+  session = null; isUploader = false; isSigner = false;
   try { localStorage.removeItem("cha.session"); } catch (e) { /* */ }
   setWho();
 }
@@ -128,6 +129,7 @@ function showLogin(msg) {
 async function whoAmI() {
   const st = await rpc("my_status");
   isUploader = !!st.uploader;
+  isSigner = !!st.signer;
   myStatus = st.status;
   pendingCount = st.pending || 0;
   setWho();
@@ -265,8 +267,7 @@ async function runPage(id) {
         <div class="head"><div><h1 class="nomargin">${esc(dayTime(r))} 出库</h1>
           <div class="meta">${fmt(r.started_at, true)}${r.ended_at ? " – " + fmt(r.ended_at).slice(6) : " · 装车中"}</div></div>
           <div class="right">${CH(r.channel)}</div></div>
-        <div class="stats"><div><b>${r.pieces}</b><span>件</span></div><div><b>${contList.length}</b><span>个货柜</span></div>
-          <div><b>${r.dropship}</b><span>一件代发</span></div></div></section>
+        <div class="stats"><div><b>${r.pieces}</b><span>件</span></div><div><b>${contList.length}</b><span>个货柜</span></div></div></section>
       <section class="card"><div class="head"><h2 class="nomargin">签字单</h2><div class="right">${sheetState}</div></div>
         ${sheets.length ? `<div class="grid">${sheets.map((s) => thumb(urls[s.path], `第 ${s.page || "?"}/${s.pages || "?"} 页 · ${fmt(s.uploaded_at)}`, `签字单第 ${s.page}/${s.pages} 页`)).join("")}</div>` : ""}
         ${isUploader ? `<p><button id="add-sheet">上传签字单</button></p>` : ""}</section>
@@ -285,13 +286,13 @@ async function runPage(id) {
               <td class="num">${t.pcs.length}${t.total ? `<span class="hint">/${t.total}</span>` : ""}${t.total && t.pcs.length < t.total ? `<div class="sub">第 ${t.pcs.join("、")} 件</div>` : ""}</td>
               <td class="mono">${esc(t.tracking || "—")}</td><td class="nowrap">${esc(span(t.first, t.last))}</td></tr>`))}</details>`;
         }).join("")}
-        ${drops.length ? `<details class="cont"><summary><span class="ctitle">一件代发</span><span class="hint">${drops.length} 件</span></summary>
-          ${table(["面单条码（SSCC）", "时间"], drops.map((d) => `<tr><td class="mono">${esc(d.code)}</td><td class="nowrap">${fmt(d.at)}</td></tr>`))}</details>` : ""}
+        ${drops.length ? `<details class="cont"><summary><span class="ctitle">无货柜</span><span class="hint">${drops.length} 件</span></summary>
+          ${table(["Ref", "面单条码（SSCC）", "时间"], drops.map((d) => `<tr><td></td><td class="mono">${esc(d.code)}</td><td class="nowrap">${fmt(d.at)}</td></tr>`))}</details>` : ""}
       </section>`;
     document.getElementById("exp").onclick = () => exportCsv(`${r.channel || ""}出库_${r.started_local.replace(/[-:]/g, "").replace("T", "_").slice(0, 13)}`,
       ["货柜", "Ref", "件号", "总件数", "快递单号", "出库时间"],
       pieces.map((p) => [p.container, p.ref, p.piece, p.total, p.tracking, fmt(p.outbound_at, true)])
-        .concat(drops.map((x) => ["一件代发", "", "", "", x.code, fmt(x.at, true)])), `一车 ${dayTime(r)} ${r.channel || ""}`);
+        .concat(drops.map((x) => ["", "", "", "", x.code, fmt(x.at, true)])), `一车 ${dayTime(r)} ${r.channel || ""}`);
     box.querySelectorAll("a[data-sheet]").forEach((a) => a.addEventListener("click", () => logEvent("sheet", id, a.dataset.sheet)));
     if (isUploader) {
       document.getElementById("add-sheet").onclick = () => pick("cam", (fs) => uploadSheet(fs[0], r));
@@ -536,15 +537,20 @@ async function usersPage() {
     const pend = users.filter((u) => u.status === "pending");
     const rest = users.filter((u) => u.status !== "pending");
     const row = (u) => `<tr><td><b>${esc(u.name || "—")}</b></td><td>${esc(u.email)}</td><td class="nowrap">${fmt(u.created_at, true)}</td>
-      <td><span class="badge ${u.status === "approved" ? "ok" : u.status === "pending" ? "warn" : ""}">${STATUS[u.status]}</span></td>
+      <td><span class="badge ${u.status === "approved" ? "ok" : u.status === "pending" ? "warn" : ""}">${STATUS[u.status]}</span>${u.can_sign ? ` <span class="badge blue">签字机</span>` : ""}</td>
       <td class="nowrap">${u.user_id === session.uid ? ""
         : u.status === "pending" ? `<button class="small-btn primary" data-u="${u.user_id}" data-s="approved">批准</button> <button class="small-btn" data-u="${u.user_id}" data-s="rejected">拒绝</button>`
-        : u.status === "approved" ? `<button class="small-btn" data-u="${u.user_id}" data-s="disabled">停用</button>`
+        : u.status === "approved" ? `<button class="small-btn" data-u="${u.user_id}" data-sign="${u.can_sign ? "0" : "1"}">${u.can_sign ? "取消签字机" : "设为签字机"}</button> <button class="small-btn" data-u="${u.user_id}" data-s="disabled">停用</button>`
         : `<button class="small-btn" data-u="${u.user_id}" data-s="approved">恢复</button>`}</td></tr>`;
     box.innerHTML = `<section class="card"><h2>待批准（${pend.length}）</h2>
         ${pend.length ? table(["姓名", "邮箱", "注册时间", "状态", ""], pend.map(row)) : `<p class="hint">暂无</p>`}</section>
       <section class="card"><h2>所有账号（${rest.length}）</h2>${table(["姓名", "邮箱", "注册时间", "状态", ""], rest.map(row))}</section>`;
-    box.querySelectorAll("button[data-u]").forEach((b) => (b.onclick = async () => {
+    box.querySelectorAll("button[data-sign]").forEach((b) => (b.onclick = async () => {
+      b.disabled = true;
+      try { await rpc("set_user_sign", { p_user: b.dataset.u, p_on: b.dataset.sign === "1" }); usersPage(); }
+      catch (e) { alert(e.message); b.disabled = false; }
+    }));
+    box.querySelectorAll("button[data-u][data-s]").forEach((b) => (b.onclick = async () => {
       const u = users.find((x) => x.user_id === b.dataset.u);
       const act = { approved: "批准", rejected: "拒绝（删除注册）", disabled: "停用" }[b.dataset.s];
       if (!confirm(`${act}：${u.name || ""} ${u.email}？`)) return;
@@ -556,7 +562,7 @@ async function usersPage() {
 }
 
 // ---------------------------------------------------------------- 访问记录（只有上传人能看）
-const ACTIONS = { login: "登录", search: "查询", run: "车次", container: "货柜", sheet: "签字单 / 照片", export: "导出", account: "账号" };
+const ACTIONS = { login: "登录", search: "查询", run: "车次", container: "货柜", sheet: "签字单 / 照片", export: "导出", account: "账号", sign: "司机签字" };
 async function logPage() {
   const today = new Date(), from = new Date(today.getTime() - 30 * 864e5);
   const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -594,6 +600,134 @@ async function logPage() {
   load();
 }
 
+// ---------------------------------------------------------------- 司机签字（PDA，2026-12-09）
+// 签字机账号登录后直接打开推送过来的那一车：简洁明细（可展开）→ 司机姓名、手写签名 → 确认。不要车牌号。
+// 签名图传到存储桶 sign/ 下，服务器记签字（一车只能签一次）；电脑软件取回签名，换成带签名的出库单。
+const deDate = (ts) => { const d = new Date(ts); return isNaN(d) ? "" : `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const bi = (de, zh) => `${esc(de)}<span class="zh">${esc(zh)}</span>`;
+async function signList() {
+  // PDA 直接打开最新推送过来的那一车；没有就显示“没有待签字的车”
+  view(`<div id="sl" class="hint">加载中…</div>`);
+  const box = document.getElementById("sl");
+  try {
+    const runs = await rpc("pending_signs");
+    if (!runs.length) {
+      box.innerHTML = `<section class="card center"><p class="hint">没有待签字的车 · Nichts zu unterschreiben</p><button class="primary big" id="reload">刷新</button></section>`;
+      document.getElementById("reload").onclick = signList;
+      return;
+    }
+    signPage(runs[0].id, runs.length - 1);
+  } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+async function signPage(id, more = 0) {
+  view(`<div id="sg" class="hint">加载中…</div>`);
+  const box = document.getElementById("sg");
+  try {
+    const d = await rpc("sign_view", { p_run: id });
+    if (!d) { box.innerHTML = `<div class="msg bad">找不到这一车</div>`; return; }
+    const r = d.run;
+    if (d.signed) {
+      box.innerHTML = `<section class="card"><div class="msg ok">${bi("Bereits unterschrieben", "已签字")} · ${esc(d.signed.driver)}</div><a class="btn" href="#/sign">返回</a></section>`;
+      return;
+    }
+    const groups = {};
+    (d.pieces || []).forEach((p) => {
+      const g = groups[p.container || ""] = groups[p.container || ""] || {};
+      (g[p.ref] = g[p.ref] || { ref: p.ref, tracking: p.tracking, n: 0 }).n++;
+    });
+    const conts = Object.keys(groups).sort();
+    const drops = d.dropship || [];
+    const pk = (n) => `${n} ${n === 1 ? "Packstück" : "Packstücke"}`;
+    const sd = (n) => `${n} ${n === 1 ? "Sendung" : "Sendungen"}`;
+    // 简洁版：每个货柜一行（几票几件）；明细收起来，要看再点开
+    const summary = conts.map((c) => {
+      const list = Object.values(groups[c]), n = list.reduce((a, t) => a + t.n, 0);
+      return `<tr><td>${c ? "Container <b>" + esc(c) + "</b>" : bi("Ohne Container", "无货柜")}</td><td class="num">${sd(list.length)}</td><td class="num"><b>${pk(n)}</b></td></tr>`;
+    }).concat(drops.length ? [`<tr><td>${bi("Ohne Container", "无货柜")}</td><td></td><td class="num"><b>${pk(drops.length)}</b></td></tr>`] : []);
+    const rows = (list) => list.map((t) => `<tr><td><div class="ref-sm">${esc(t.ref || "—")}</div><div class="mono sub">${esc(t.tracking || "")}</div></td><td class="num big-n">${t.n}</td></tr>`);
+    const detail = conts.map((c) => `<h3>${c ? "Container " + esc(c) : bi("Ohne Container", "无货柜")}</h3>${table([`Ref · ${bi("Sendungsnummer", "运单号")}`, bi("Anzahl", "件数") + "#"], rows(Object.values(groups[c])))}`).join("")
+      + (drops.length ? `<h3>${bi("Ohne Container", "无货柜")}</h3>${table([`Ref · ${bi("Sendungsnummer", "运单号")}`, bi("Anzahl", "件数") + "#"], rows(drops.map((x) => ({ ref: "", tracking: x.code, n: 1 }))))}` : "");
+    box.innerHTML = `${more ? `<p class="hint">还有 ${more} 车待签字</p>` : ""}
+      <section class="card sign-view"><h1 class="nomargin">${esc(r.channel || "")} Warenausgang<span class="zh">${esc(r.channel || "")} 出库 · ${deDate(r.started_at)}</span></h1>
+        <div class="total">${pk(r.pieces)}<span class="zh">共 ${r.pieces} 件</span></div>
+        <table class="tbl summary"><tbody>${summary.join("")}</tbody></table>
+        <details class="cont"><summary>Liste anzeigen · 查看明细</summary>${detail}</details>
+      </section>
+      <section class="card sign-form"><form id="sf">
+        <label>${bi("Name des Fahrers", "司机姓名")}<input name="driver" maxlength="60" autocomplete="off" required></label>
+        <div class="pad-head"><span>${bi("Unterschrift", "签名")}</span><button type="button" class="small-btn" id="clear">Löschen · 清除</button></div>
+        <canvas id="pad" class="pad"></canvas>
+        <button class="primary big" type="submit" id="ok">Unterschreiben · 确认签字</button>
+        <div id="sm"></div></form></section>`;
+    const pad = signaturePad(document.getElementById("pad"));
+    document.getElementById("clear").onclick = pad.clear;
+    const f = document.getElementById("sf"), sm = document.getElementById("sm");
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      if (!f.driver.value.trim()) { sm.innerHTML = `<div class="msg bad">${bi("Bitte Namen eintragen", "请填司机姓名")}</div>`; return; }
+      if (pad.empty()) { sm.innerHTML = `<div class="msg bad">${bi("Bitte unterschreiben", "请签名")}</div>`; return; }
+      const btn = document.getElementById("ok");
+      btn.disabled = true;
+      sm.innerHTML = `<div class="msg">上传中…</div>`;
+      try {
+        const blob = await pad.png();
+        const name = `sign/${id.replace(/[^0-9A-Za-z_-]/g, "_")}-${Date.now()}.png`;
+        const res = await call("/storage/v1/object/files/" + name, { method: "POST", headers: { "Content-Type": "image/png" }, body: blob, timeout: 60000 });
+        if (!res.ok) throw new Error("上传失败：" + (await res.text()).slice(0, 200));
+        await rpc("sign_run", { p_run: id, p_driver: f.driver.value.trim(), p_path: name });
+        view(`<section class="card center"><div class="msg ok big">${bi("Unterschrieben ✓", "已签字")}</div>
+          <p class="hint">${esc(truckName(r))} · ${esc(f.driver.value.trim())}</p>
+          <button class="primary big" id="next">${more ? "下一车" : "完成"}</button></section>`);
+        document.getElementById("next").onclick = signList;
+      } catch (err) {
+        const m = /already_signed/.test(err.message) ? "这一车已经签过字了" : /run_not_ended/.test(err.message) ? "这一车还没结束" : err.message;
+        sm.innerHTML = `<div class="msg bad">${esc(m)}</div>`;
+        btn.disabled = false;
+      }
+    };
+  } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+// 手写签名板：触摸 / 鼠标 / 触控笔都行；导出透明底的 PNG（只取写过字的那一块）
+function signaturePad(cv) {
+  const ctx = cv.getContext("2d");
+  let drawing = false, last = null, inked = false, box = null;
+  const fit = () => {
+    const r = cv.getBoundingClientRect(), k = window.devicePixelRatio || 1;
+    cv.width = Math.round(r.width * k); cv.height = Math.round(r.height * k);
+    ctx.setTransform(k, 0, 0, k, 0, 0);
+    ctx.lineWidth = 2.6; ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#000";
+    inked = false; box = null;
+  };
+  const pos = (e) => { const r = cv.getBoundingClientRect(); const t = e.touches ? e.touches[0] : e; return { x: t.clientX - r.left, y: t.clientY - r.top }; };
+  const grow = (p) => { box = box ? { x0: Math.min(box.x0, p.x), y0: Math.min(box.y0, p.y), x1: Math.max(box.x1, p.x), y1: Math.max(box.y1, p.y) } : { x0: p.x, y0: p.y, x1: p.x, y1: p.y }; };
+  const down = (e) => { e.preventDefault(); drawing = true; last = pos(e); grow(last); ctx.beginPath(); ctx.arc(last.x, last.y, 1.2, 0, 7); ctx.fill(); inked = true; };
+  const move = (e) => {
+    if (!drawing) return;
+    e.preventDefault();
+    const p = pos(e);
+    ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke();
+    last = p; grow(p); inked = true;
+  };
+  const up = () => { drawing = false; };
+  cv.addEventListener("touchstart", down, { passive: false }); cv.addEventListener("touchmove", move, { passive: false });
+  cv.addEventListener("touchend", up); cv.addEventListener("mousedown", down); cv.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+  fit();
+  return {
+    clear: () => { ctx.clearRect(0, 0, cv.width, cv.height); fit(); },
+    empty: () => !inked,
+    png: () => new Promise((ok) => {
+      const k = window.devicePixelRatio || 1, m = 8;
+      const x0 = Math.max(0, (box.x0 - m) * k), y0 = Math.max(0, (box.y0 - m) * k);
+      const w = Math.min(cv.width - x0, (box.x1 - box.x0 + 2 * m) * k), h = Math.min(cv.height - y0, (box.y1 - box.y0 + 2 * m) * k);
+      const out = document.createElement("canvas");
+      out.width = Math.max(1, Math.round(w)); out.height = Math.max(1, Math.round(h));
+      out.getContext("2d").drawImage(cv, x0, y0, w, h, 0, 0, out.width, out.height);
+      out.toBlob(ok, "image/png");
+    }),
+  };
+}
+
 // ---------------------------------------------------------------- 路由
 async function route() {
   const h = decodeURIComponent(location.hash.slice(1) || "/");
@@ -602,6 +736,7 @@ async function route() {
   if (session.expires_at < Date.now() + 60000 && !(await refresh())) { showLogin("请重新登录"); return; }
   if (!isUploader && myStatus !== "approved") return showPending();
   if (h === "/users" && isUploader) return usersPage();
+  if ((h === "/sign" && (isSigner || isUploader)) || (isSigner && !isUploader && h === "/")) return signList();
   if (h.startsWith("/q/")) return search(h.slice(3));
   if (h.startsWith("/run/")) return runPage(h.slice(5));
   if (h.startsWith("/c/")) return containerPage(h.slice(3));

@@ -127,3 +127,21 @@ details.cont .tw { margin: 0; }
         font-size: 12px; font-weight: 700; text-align: center; }
 button.small-btn.primary { color: #fff; }
 .foot { margin: 14px 0 0; text-align: center; font-size: 14px; }
+
+/* 司机签字（PDA，2026-12-09） */
+.zh { display: block; font-size: .72em; font-weight: 400; color: #666; }
+h1 .zh { font-size: .5em; }
+th .zh { font-size: .8em; }
+.sign-list li a { display: block; padding: 14px 4px; font-size: 1.1em; }
+.sign-form label { display: block; margin: 0 0 14px; font-weight: 600; }
+.sign-form input { display: block; width: 100%; margin-top: 6px; font-size: 1.15em; padding: 10px; box-sizing: border-box; }
+.pad-head { display: flex; justify-content: space-between; align-items: flex-end; font-weight: 600; margin-bottom: 6px; }
+.pad { display: block; width: 100%; height: 200px; border: 2px solid #222; border-radius: 6px; background: #fff; touch-action: none; margin-bottom: 14px; }
+.msg.big { font-size: 1.3em; padding: 18px; }
+.sign-view .tw, .sign-view table { width: 100%; }
+.sign-view td .sub { font-size: .85em; color: #888; word-break: break-all; }
+.sign-view .ref-sm { word-break: break-all; }
+.sign-view .big-n { font-size: 1.2em; font-weight: 700; width: 3.5em; }
+.sign-form { overflow: hidden; }
+.sign-view .total { font-size: 1.6em; font-weight: 700; margin: 12px 0 6px; }
+.sign-view .summary td { padding: 8px 4px; }
