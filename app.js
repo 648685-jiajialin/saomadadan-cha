@@ -31,7 +31,7 @@ function truckName(r) {
 function view(html) { $app.innerHTML = html; window.scrollTo(0, 0); }
 function setWho() {
   document.getElementById("who").innerHTML = session
-    ? `${isSigner || isUploader ? `<a href="#/sign">待签字</a> · ` : ""}${isUploader ? `<a href="#/users">账号管理${pendingCount ? ` <span class="pill">${pendingCount}</span>` : ""}</a> · <a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
+    ? `${isSigner || isUploader ? `<a href="#/load">装车拍照</a> · <a href="#/sign">待签字</a> · ` : ""}${isUploader ? `<a href="#/users">账号管理${pendingCount ? ` <span class="pill">${pendingCount}</span>` : ""}</a> · <a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
 }
 
 // ---------------------------------------------------------------- 服务器（直连连不上自动换备用中转）
@@ -203,7 +203,8 @@ async function search(q) {
     const qq = q.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
     const conts = [...new Set(rows.map((r) => r.container).filter((c) => c && c.toUpperCase() === qq))];
     const byRef = {};
-    rows.forEach((r) => (byRef[r.ref + "|" + r.container] = byRef[r.ref + "|" + r.container] || []).push(r));
+    const key = (r) => r.ref ? r.ref + "|" + r.container : "d|" + r.sscc;     // 无面单记录：按面单底部条码分
+    rows.forEach((r) => (byRef[key(r)] = byRef[key(r)] || []).push(r));
     const groups = Object.values(byRef);
     box.innerHTML = conts.map((c) => `<a class="card go" href="#/c/${encodeURIComponent(c)}"><b>货柜 ${esc(c)}</b> →</a>`).join("")
       + `<div class="bar2"><span class="hint">找到 ${groups.length} 票 ${rows.length} 件${groups.length > 60 ? "（显示前 60 票）" : ""}</span>${exportBtn("exp")}</div>`
@@ -232,12 +233,13 @@ function pieceRow(p, run) {
     "在库": `<span class="warn">● 在仓库</span>`, "未打印": `<span class="muted">● 未打印</span>` }[p.state] || esc(p.state);
   const when = p.outbound_at ? fmt(p.outbound_at) : (p.printed_at ? `贴单 ${fmt(p.printed_at)}` : "");
   const truck = run ? `<a href="#/run/${encodeURIComponent(run.id)}">${esc(dayTime(run))} ${esc(run.channel || "")} 车 →</a>`
+    + (p.row ? ` <a class="rowlink" href="#/run/${encodeURIComponent(run.id)}/row/${p.row.n}">第 ${p.row.n} 排照片</a>` : "")
     : "";
   return `<tr><td class="num">${n}</td><td class="nowrap">${st}</td><td class="nowrap">${when}</td><td>${truck}</td></tr>`;
 }
 
 // ---------------------------------------------------------------- 一车
-async function runPage(id) {
+async function runPage(id, rowN = 0) {
   view(`<p class="back"><a href="#/">← 返回</a></p><div id="run" class="hint">加载中…</div>`);
   const box = document.getElementById("run");
   try {
@@ -246,7 +248,8 @@ async function runPage(id) {
     const r = d.run, pieces = d.pieces || [], files = d.files || [], drops = d.dropship || [];
     const sheets = files.filter((f) => f.kind === "sheet");
     const photos = files.filter((f) => f.kind === "photo");
-    const urls = await signed(files.map((f) => f.path));
+    const rows = d.rows || [], open = d.open || [];
+    const urls = await signed(files.map((f) => f.path).concat(rows.flatMap((x) => x.photos.map((p) => p.path))));
     const pagesTotal = Math.max(0, ...sheets.map((s) => s.pages || 0));
     const have = new Set(sheets.map((s) => s.page));
     const missing = [];
@@ -274,6 +277,12 @@ async function runPage(id) {
       <section class="card"><div class="head"><h2 class="nomargin">装车照片</h2><div class="right"><span class="hint">${photos.length} 张</span></div></div>
         ${photos.length ? `<div class="grid">${photos.map((s) => thumb(urls[s.path], fmt(s.uploaded_at), "装车照片")).join("")}</div>` : ""}
         ${isUploader ? `<p><button id="add-photo">上传照片</button></p>` : ""}</section>
+      ${rows.length ? `<section class="card"><div class="head"><h2 class="nomargin">分排照片</h2><div class="right"><span class="hint">${rows.length} 排</span></div></div>
+        ${rows.map((x) => `<details class="cont" id="row-${x.n}"${x.n === rowN ? " open" : ""}><summary>
+            <span class="ctitle">第 ${x.n} 排</span><span class="hint">${x.items.length} 件 · ${fmt(x.closed)}</span></summary>
+          <div class="grid pad">${x.photos.map((p) => thumb(urls[p.path], fmt(p.taken_at), `第 ${x.n} 排`)).join("")}</div>
+          ${itemTable(x.items)}</details>`).join("")}
+        ${open.length ? `<p class="hint">最后一张照片之后扫的 ${open.length} 件没有照片</p>` : ""}</section>` : ""}
       <section class="card"><div class="head"><h2 class="nomargin">货物明细</h2><div class="right">${exportBtn("exp")}</div></div>
         ${contList.map(([c, refs], i) => {
           const list = Object.values(refs);
@@ -294,11 +303,17 @@ async function runPage(id) {
       pieces.map((p) => [p.container, p.ref, p.piece, p.total, p.tracking, fmt(p.outbound_at, true)])
         .concat(drops.map((x) => ["", "", "", "", x.code, fmt(x.at, true)])), `一车 ${dayTime(r)} ${r.channel || ""}`);
     box.querySelectorAll("a[data-sheet]").forEach((a) => a.addEventListener("click", () => logEvent("sheet", id, a.dataset.sheet)));
+    if (rowN && document.getElementById("row-" + rowN)) document.getElementById("row-" + rowN).scrollIntoView({ block: "start" });
     if (isUploader) {
       document.getElementById("add-sheet").onclick = () => pick("cam", (fs) => uploadSheet(fs[0], r));
       document.getElementById("add-photo").onclick = () => pick("cam-multi", (fs) => uploadPhotos(fs, r));
     }
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+// 一排的件：面单底部条码为主（无面单记录的件没有 Ref）
+function itemTable(items) {
+  return items.length ? table(["面单底部条码", "Ref", "件"], items.map((t) => `<tr><td class="mono">${esc(t.code || "—")}</td>
+    <td class="ref-sm">${esc(t.ref || "")}</td><td class="num">${t.total ? `${t.piece}/${t.total}` : ""}</td></tr>`)) : `<p class="hint pad">没有扫到件</p>`;
 }
 function thumb(url, cap, what = "") {
   return url ? `<figure><a href="${esc(url)}" target="_blank" rel="noopener" data-sheet="${esc(what)}"><img src="${esc(url)}" loading="lazy" alt=""></a><figcaption>${esc(cap)}</figcaption></figure>` : "";
@@ -613,13 +628,14 @@ async function signList() {
     const runs = await rpc("pending_signs");
     if (!runs.length) {
       box.innerHTML = `<section class="card center"><p class="hint">没有待签字的车 · Nichts zu unterschreiben</p><button class="primary big" id="reload">刷新</button></section>`;
-      document.getElementById("reload").onclick = signList;
-      return;
+      document.getElementById("reload").onclick = pdaWait;
+      return waitPush();
     }
     signPage(runs[0].id, runs.length - 1);
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
 async function signPage(id, more = 0) {
+  stopLoadTimer();
   view(`<div id="sg" class="hint">加载中…</div>`);
   const box = document.getElementById("sg");
   try {
@@ -627,7 +643,8 @@ async function signPage(id, more = 0) {
     if (!d) { box.innerHTML = `<div class="msg bad">找不到这一车</div>`; return; }
     const r = d.run;
     if (d.signed) {
-      box.innerHTML = `<section class="card"><div class="msg ok">${bi("Bereits unterschrieben", "已签字")} · ${esc(d.signed.driver)}</div><a class="btn" href="#/sign">返回</a></section>`;
+      box.innerHTML = `<section class="card"><div class="msg ok">${bi("Bereits unterschrieben", "已签字")} · ${esc(d.signed.driver)}</div><button id="back">返回</button></section>`;
+      document.getElementById("back").onclick = pdaWait;
       return;
     }
     const groups = {};
@@ -678,7 +695,7 @@ async function signPage(id, more = 0) {
         view(`<section class="card center"><div class="msg ok big">${bi("Unterschrieben ✓", "已签字")}</div>
           <p class="hint">${esc(truckName(r))} · ${esc(f.driver.value.trim())}</p>
           <button class="primary big" id="next">${more ? "下一车" : "完成"}</button></section>`);
-        document.getElementById("next").onclick = signList;
+        document.getElementById("next").onclick = pdaWait;
       } catch (err) {
         const m = /already_signed/.test(err.message) ? "这一车已经签过字了" : /run_not_ended/.test(err.message) ? "这一车还没结束" : err.message;
         sm.innerHTML = `<div class="msg bad">${esc(m)}</div>`;
@@ -728,17 +745,173 @@ function signaturePad(cv) {
   };
 }
 
+// ---------------------------------------------------------------- 装车分排拍照（PDA，2026-12-10）
+// 电脑照常扫出库；每装完一排，PDA 拍一张。上一张之后、这一张之前扫的件就是这一排（按面单底部条码）。
+let loadTimer = null, loadBusy = false, loadNotice = null, serverOffset = 0, loadUrls = {}, loadKey = "", loadSeq = 0;
+function stopLoadTimer() { if (loadTimer) { clearInterval(loadTimer); loadTimer = null; } }
+async function pdaHome() {
+  // PDA 首页：电脑推送过来要签字的 → 签字；还在装的车 → 拍照；都没有 → 等着（推送一到自己跳过去）
+  stopLoadTimer();
+  try {
+    const signs = await rpc("pending_signs");
+    if (signs.length) return signPage(signs[0].id, signs.length - 1);
+    const runs = (await rpc("loading_runs")).filter((r) => !r.ended_at);
+    if (runs.length) return loadList(runs);
+  } catch (e) { /* 下面等着重试 */ }
+  return signList();
+}
+// 签完 / 返回：签字机回首页等下一车；电脑账号回待签字
+function pdaWait() { return isSigner && !isUploader ? pdaHome() : signList(); }
+// 等推送：每 5 秒看一次，电脑点了结束装车（或开始装新的一车）就自己跳过去
+function waitPush() {
+  stopLoadTimer();
+  const here = $app.firstElementChild;
+  loadTimer = setInterval(async () => {
+    if (loadBusy || $app.firstElementChild !== here) return stopLoadTimer();
+    try {
+      const signs = await rpc("pending_signs");
+      if ($app.firstElementChild !== here) return;
+      if (signs.length) return signPage(signs[0].id, signs.length - 1);
+      if (isSigner && !isUploader && (await rpc("loading_runs")).some((r) => !r.ended_at) && $app.firstElementChild === here) return pdaHome();
+    } catch (e) { /* 下次再看 */ }
+  }, 5000);
+}
+async function loadList(runs) {
+  view(`<div id="ll" class="hint">加载中…</div>`);
+  const box = document.getElementById("ll");
+  try {
+    runs = runs || await rpc("loading_runs");
+    if (runs.length === 1) return loadPage(runs[0].id);
+    if (!runs.length) {
+      box.innerHTML = `<section class="card center"><p class="hint">现在没有正在装的车</p><button class="primary big" id="reload">刷新</button>
+        <p><a href="#/sign">待签字</a></p></section>`;
+      document.getElementById("reload").onclick = () => loadList();
+      return waitPush();
+    }
+    box.innerHTML = `<section class="card"><h2>选择车次</h2><ul class="list runs">${runs.map((r) => `<li><a href="#" data-id="${esc(r.id)}"><b>${esc(truckName(r))}</b>
+      <span class="muted"> · ${r.pieces} 件${r.ended_at ? " · 已结束" : ""}</span></a></li>`).join("")}</ul></section>`;
+    box.querySelectorAll("a[data-id]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); loadPage(a.dataset.id); }));
+  } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+async function loadPage(id) {
+  loadNotice = null;
+  loadKey = "";
+  view(`<div id="ld" class="hint">加载中…</div>`);
+  await loadRefresh(id);
+  stopLoadTimer();
+  loadTimer = setInterval(() => { if (!loadBusy && document.getElementById("ld")) loadRefresh(id); }, 5000);   // 电脑边扫边传
+}
+async function loadRefresh(id) {
+  const box = document.getElementById("ld");
+  if (!box) return;
+  const seq = ++loadSeq;                      // 拍照 / 删除之后，晚到的旧数据不要再画
+  try {
+    const v = await rpc("load_view", { p_run: id });
+    if (seq !== loadSeq || loadBusy) return;
+    if (!v) { box.innerHTML = `<div class="msg bad">找不到这一车</div>`; return; }
+    serverOffset = Date.parse(v.now) - Date.now();
+    if (v.run.ended_at && v.run.push_at) {                // 电脑点了结束装车：自动转到签字
+      const signs = await rpc("pending_signs");
+      if (seq !== loadSeq || loadBusy || !document.getElementById("ld")) return;
+      if (signs.some((r) => r.id === id)) { stopLoadTimer(); return signPage(id, signs.length - 1); }
+    }
+    const key = JSON.stringify([v.run, v.rows, v.open]);
+    if (key === loadKey && document.getElementById("shoot")) return;    // 没变化：不重画（展开的排不会收起）
+    loadKey = key;
+    renderLoad(v);
+  } catch (e) { if (!loadBusy) box.innerHTML = `<div class="msg bad">${esc(e.message)}</div>`; }
+}
+function codeList(items) {
+  return `<ul class="codes">${items.map((t) => `<li><span class="mono">${esc(t.code || "—")}</span>${t.ref ? `<span class="sub">${esc(t.ref)}${t.total ? ` · ${t.piece}/${t.total}` : ""}</span>` : ""}</li>`).join("")}</ul>`;
+}
+async function renderLoad(v) {
+  const box = document.getElementById("ld");
+  if (!box) return;
+  const r = v.run, rows = v.rows || [], open = v.open || [];
+  const total = rows.reduce((a, x) => a + x.items.length, 0) + open.length;
+  const mine = loadNotice && rows.find((x) => x.photos.some((p) => p.path === loadNotice.path));
+  const photo = mine && mine.photos.find((p) => p.path === loadNotice.path);
+  const need = rows.flatMap((x) => x.photos.map((p) => p.path)).filter((p) => !loadUrls[p]);
+  if (need.length) Object.assign(loadUrls, await signed(need));       // 每 5 秒刷新：照片链接只取一次，图片不重新加载
+  const urls = loadUrls;
+  const next = rows.length + 1;
+  box.innerHTML = `<section class="card"><div class="head"><div><h1 class="nomargin">${esc(truckName(r))}</h1>
+        <div class="meta">已扫 ${total} 件 · 已拍 ${rows.length} 排${r.ended_at ? " · 已结束" : ""}</div></div><div class="right">${CH(r.channel)}</div></div></section>
+    ${mine ? `<section class="card"><div class="msg ok">第 ${mine.n} 排：${mine.items.length} 件</div>
+        ${thumb(urls[photo.path], fmt(photo.taken_at), `第 ${mine.n} 排`)}${codeList(mine.items)}
+        <div class="two"><button id="again">再拍一张（第 ${mine.n} 排）</button><button id="del">删掉这张</button></div></section>` : ""}
+    <section class="card"><h2>第 ${next} 排 · 已扫 ${open.length} 件</h2>
+      ${open.length ? codeList(open) : `<p class="hint">这一排还没扫到件</p>`}
+      <button class="primary big" id="shoot">拍第 ${next} 排</button><div id="lm"></div></section>
+    ${rows.length ? `<section class="card"><h2>已拍</h2>${rows.slice().reverse().map((x) => `<details class="cont"><summary>
+        <span class="ctitle">第 ${x.n} 排</span><span class="hint">${x.items.length} 件 · ${fmt(x.closed)}</span></summary>
+        <div class="grid pad">${x.photos.map((p) => thumb(urls[p.path], fmt(p.taken_at), `第 ${x.n} 排`)).join("")}</div>${codeList(x.items)}</details>`).join("")}</section>` : ""}`;
+  document.getElementById("shoot").onclick = () => shootRow(r, false);
+  if (mine) {
+    document.getElementById("again").onclick = () => shootRow(r, true);
+    document.getElementById("del").onclick = () => deleteRowPhoto(r, photo);
+  }
+}
+function shootRow(run, same) {
+  pick("cam", async (fs) => {
+    const taken = new Date(Date.now() + serverOffset).toISOString();     // 按下拍照的时间（按服务器时间校正）
+    const lm = document.getElementById("lm");
+    if (loadBusy) return;
+    loadBusy = true;
+    loadSeq++;
+    lockLoad(true);                                                    // 上传中不能再拍 / 删（免得多出一排）
+    if (lm) lm.innerHTML = `<div class="msg">上传中…</div>`;
+    try {
+      const blob = await compress(await loadBitmap(fs[0]), 1600);
+      const name = `rows/${run.id.replace(/[^0-9A-Za-z_-]/g, "_")}/${Date.now()}.jpg`;
+      const res = await call("/storage/v1/object/files/" + name, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: blob, timeout: 120000 });
+      if (!res.ok) throw new Error("上传失败：" + (await res.text()).slice(0, 200));
+      const v = await rpc("add_row_photo", { p_run: run.id, p_path: name, p_same: same, p_taken: taken });
+      loadNotice = { path: name };
+      loadSeq++;
+      loadKey = JSON.stringify([v.run, v.rows, v.open]);
+      await renderLoad(v);
+      window.scrollTo(0, 0);
+    } catch (e) {
+      lockLoad(false);
+      if (lm) lm.innerHTML = `<div class="msg bad">${esc(e.message)}</div>`;
+    } finally { loadBusy = false; }
+  });
+}
+async function deleteRowPhoto(run, photo) {
+  if (loadBusy || !confirm("删掉这张照片？")) return;
+  loadBusy = true;
+  loadSeq++;
+  lockLoad(true);
+  try {
+    const d = await rpc("delete_row_photo", { p_id: photo.id });
+    if (!d) throw new Error("删不掉（两天以前的照片不能删）");
+    call("/storage/v1/object/files", { method: "DELETE", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prefixes: [photo.path] }) }).catch(() => {});
+    loadNotice = null;
+    loadSeq++;
+    loadKey = JSON.stringify([d.view.run, d.view.rows, d.view.open]);
+    await renderLoad(d.view);
+  } catch (e) { lockLoad(false); alert(e.message); } finally { loadBusy = false; }
+}
+function lockLoad(on) {
+  ["shoot", "again", "del"].forEach((id) => { const b = document.getElementById(id); if (b) b.disabled = on; });
+}
+
 // ---------------------------------------------------------------- 路由
 async function route() {
+  stopLoadTimer();
   const h = decodeURIComponent(location.hash.slice(1) || "/");
   if (h === "/logout") { logout(); location.hash = "#/"; return; }
   if (!session) { if (h === "/signup") showSignup(); else showLogin(); return; }
   if (session.expires_at < Date.now() + 60000 && !(await refresh())) { showLogin("请重新登录"); return; }
   if (!isUploader && myStatus !== "approved") return showPending();
   if (h === "/users" && isUploader) return usersPage();
-  if ((h === "/sign" && (isSigner || isUploader)) || (isSigner && !isUploader && h === "/")) return signList();
+  if (h === "/load" && (isSigner || isUploader)) return loadList();
+  if (h === "/sign" && (isSigner || isUploader)) return signList();
+  if (isSigner && !isUploader && h === "/") return pdaHome();
   if (h.startsWith("/q/")) return search(h.slice(3));
-  if (h.startsWith("/run/")) return runPage(h.slice(5));
+  if (h.startsWith("/run/")) { const [id, n] = h.slice(5).split("/row/"); return runPage(id, Number(n) || 0); }
   if (h.startsWith("/c/")) return containerPage(h.slice(3));
   if (h === "/log" && isUploader) return logPage();
   return home();
