@@ -28,7 +28,8 @@ function truckName(r) {
   const s = r.started_local || "";
   return `${s.slice(5, 7)}月${s.slice(8, 10)}日 ${s.slice(11, 16)} ${r.channel || ""} 车`;
 }
-function view(html) { $app.innerHTML = html; window.scrollTo(0, 0); }
+let navGen = 0;                                   // 每画一个新页面 +1：异步回来时页面已经换了，就不再动它
+function view(html) { navGen++; $app.innerHTML = html; window.scrollTo(0, 0); }
 function setWho() {
   document.getElementById("who").innerHTML = session
     ? `${isSigner || isUploader ? `<a href="#/load">装车拍照</a> · <a href="#/sign">待签字</a> · ` : ""}${isUploader ? `<a href="#/users">账号管理${pendingCount ? ` <span class="pill">${pendingCount}</span>` : ""}</a> · <a href="#/log">访问记录</a> · ` : ""}${esc(session.email)} · <a href="#/logout">退出</a>` : "";
@@ -209,8 +210,8 @@ async function search(q) {
     box.innerHTML = conts.map((c) => `<a class="card go" href="#/c/${encodeURIComponent(c)}"><b>货柜 ${esc(c)}</b> →</a>`).join("")
       + `<div class="bar2"><span class="hint">找到 ${groups.length} 票 ${rows.length} 件${groups.length > 60 ? "（显示前 60 票）" : ""}</span>${exportBtn("exp")}</div>`
       + groups.slice(0, 60).map((ps) => refCard(ps, runOf)).join("");
-    document.getElementById("exp").onclick = () => exportCsv(`查询_${q}`, ["Ref", "货柜", "渠道", "快递单号", "件号", "总件数", "状态", "出库时间", "哪一车", "货物"],
-      rows.map((p) => [p.ref, p.container, p.channel, p.tracking, p.piece, p.total, p.state, fmt(p.outbound_at, true),
+    document.getElementById("exp").onclick = () => exportCsv(`查询_${q}`, ["Ref", "货柜", "渠道", "面单底部条码", "快递单号", "件号", "总件数", "状态", "出库时间", "哪一车", "货物"],
+      rows.map((p) => [p.ref, p.container, p.channel, p.sscc, p.tracking, p.piece, p.total, p.state, fmt(p.outbound_at, true),
         runOf[p.run_id] ? `${runOf[p.run_id].started_local.replace("T", " ").slice(0, 16)} ${runOf[p.run_id].channel || ""}` : "", p.goods]), `查询 ${q}`);
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
@@ -632,7 +633,7 @@ async function signList() {
       return waitPush();
     }
     signPage(runs[0].id, runs.length - 1);
-  } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+  } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; waitPush(); }
 }
 async function signPage(id, more = 0) {
   stopLoadTimer();
@@ -754,11 +755,23 @@ async function pdaHome() {
   stopLoadTimer();
   try {
     const signs = await rpc("pending_signs");
-    if (signs.length) return signPage(signs[0].id, signs.length - 1);
+    if (signs.length) return pdaSign(signs[0].id, signs.length - 1);
     const runs = (await rpc("loading_runs")).filter((r) => !r.ended_at);
     if (runs.length) return loadList(runs);
   } catch (e) { /* 下面等着重试 */ }
   return signList();
+}
+// 去签字之前：最后一排还没拍照 → 先拍最后一排，拍完自动去签字（每一排都要有照片）
+async function pdaSign(id, more = 0) {
+  const g = navGen;
+  let v;
+  try { v = await rpc("load_view", { p_run: id }); } catch (e) {          // 连不上：等着重试，不跳过最后一排
+    if (g !== navGen) return;
+    view(`<section class="card center"><p class="hint">连不上服务器，正在重试</p></section>`);
+    return waitPush();
+  }
+  if (g !== navGen) return;
+  return v && (v.open || []).length ? loadPage(id) : signPage(id, more);
 }
 // 签完 / 返回：签字机回首页等下一车；电脑账号回待签字
 function pdaWait() { return isSigner && !isUploader ? pdaHome() : signList(); }
@@ -766,14 +779,17 @@ function pdaWait() { return isSigner && !isUploader ? pdaHome() : signList(); }
 function waitPush() {
   stopLoadTimer();
   const here = $app.firstElementChild;
+  let asking = false;                                     // 上一次还没回来：这次不问（不叠着问）
   loadTimer = setInterval(async () => {
     if (loadBusy || $app.firstElementChild !== here) return stopLoadTimer();
+    if (asking) return;
+    asking = true;
     try {
       const signs = await rpc("pending_signs");
       if ($app.firstElementChild !== here) return;
-      if (signs.length) return signPage(signs[0].id, signs.length - 1);
+      if (signs.length) return pdaSign(signs[0].id, signs.length - 1);
       if (isSigner && !isUploader && (await rpc("loading_runs")).some((r) => !r.ended_at) && $app.firstElementChild === here) return pdaHome();
-    } catch (e) { /* 下次再看 */ }
+    } catch (e) { /* 下次再看 */ } finally { asking = false; }
   }, 5000);
 }
 async function loadList(runs) {
@@ -797,7 +813,9 @@ async function loadPage(id) {
   loadNotice = null;
   loadKey = "";
   view(`<div id="ld" class="hint">加载中…</div>`);
+  const g = navGen;
   await loadRefresh(id);
+  if (g !== navGen && !document.getElementById("ld")) return;      // 已经去了别的页面（比如签字）：不装定时器
   stopLoadTimer();
   loadTimer = setInterval(() => { if (!loadBusy && document.getElementById("ld")) loadRefresh(id); }, 5000);   // 电脑边扫边传
 }
@@ -810,7 +828,7 @@ async function loadRefresh(id) {
     if (seq !== loadSeq || loadBusy) return;
     if (!v) { box.innerHTML = `<div class="msg bad">找不到这一车</div>`; return; }
     serverOffset = Date.parse(v.now) - Date.now();
-    if (v.run.ended_at && v.run.push_at) {                // 电脑点了结束装车：自动转到签字
+    if (v.run.ended_at && v.run.push_at && !(v.open || []).length) {   // 电脑点了结束装车、最后一排也拍了：自动转到签字
       const signs = await rpc("pending_signs");
       if (seq !== loadSeq || loadBusy || !document.getElementById("ld")) return;
       if (signs.some((r) => r.id === id)) { stopLoadTimer(); return signPage(id, signs.length - 1); }
@@ -827,22 +845,25 @@ function codeList(items) {
 async function renderLoad(v) {
   const box = document.getElementById("ld");
   if (!box) return;
+  const seq = loadSeq;
   const r = v.run, rows = v.rows || [], open = v.open || [];
   const total = rows.reduce((a, x) => a + x.items.length, 0) + open.length;
   const mine = loadNotice && rows.find((x) => x.photos.some((p) => p.path === loadNotice.path));
   const photo = mine && mine.photos.find((p) => p.path === loadNotice.path);
   const need = rows.flatMap((x) => x.photos.map((p) => p.path)).filter((p) => !loadUrls[p]);
   if (need.length) Object.assign(loadUrls, await signed(need));       // 每 5 秒刷新：照片链接只取一次，图片不重新加载
+  if (seq !== loadSeq || !document.getElementById("ld")) return;      // 等链接时有了更新的数据：不画旧的
   const urls = loadUrls;
   const next = rows.length + 1;
+  const last = !!(r.ended_at && open.length);              // 电脑已经结束装车，最后一排还没拍
   box.innerHTML = `<section class="card"><div class="head"><div><h1 class="nomargin">${esc(truckName(r))}</h1>
         <div class="meta">已扫 ${total} 件 · 已拍 ${rows.length} 排${r.ended_at ? " · 已结束" : ""}</div></div><div class="right">${CH(r.channel)}</div></div></section>
     ${mine ? `<section class="card"><div class="msg ok">第 ${mine.n} 排：${mine.items.length} 件</div>
         ${thumb(urls[photo.path], fmt(photo.taken_at), `第 ${mine.n} 排`)}${codeList(mine.items)}
         <div class="two"><button id="again">再拍一张（第 ${mine.n} 排）</button><button id="del">删掉这张</button></div></section>` : ""}
-    <section class="card"><h2>第 ${next} 排 · 已扫 ${open.length} 件</h2>
+    <section class="card"><h2>${last ? "装车已结束 · " : ""}第 ${next} 排 · 已扫 ${open.length} 件</h2>
       ${open.length ? codeList(open) : `<p class="hint">这一排还没扫到件</p>`}
-      <button class="primary big" id="shoot">拍第 ${next} 排</button><div id="lm"></div></section>
+      <button class="primary big" id="shoot">${last ? "拍最后一排" : `拍第 ${next} 排`}</button><div id="lm"></div></section>
     ${rows.length ? `<section class="card"><h2>已拍</h2>${rows.slice().reverse().map((x) => `<details class="cont"><summary>
         <span class="ctitle">第 ${x.n} 排</span><span class="hint">${x.items.length} 件 · ${fmt(x.closed)}</span></summary>
         <div class="grid pad">${x.photos.map((p) => thumb(urls[p.path], fmt(p.taken_at), `第 ${x.n} 排`)).join("")}</div>${codeList(x.items)}</details>`).join("")}</section>` : ""}`;
@@ -872,6 +893,8 @@ function shootRow(run, same) {
       loadKey = JSON.stringify([v.run, v.rows, v.open]);
       await renderLoad(v);
       window.scrollTo(0, 0);
+      if (v.run.ended_at && v.run.push_at && !(v.open || []).length)      // 最后一排拍好了：看一眼，自动去签字
+        setTimeout(() => { if (document.getElementById("ld") && !loadBusy) loadRefresh(run.id); }, 1500);
     } catch (e) {
       lockLoad(false);
       if (lm) lm.innerHTML = `<div class="msg bad">${esc(e.message)}</div>`;
